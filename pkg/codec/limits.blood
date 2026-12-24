@@ -1,0 +1,65 @@
+/// Counts and address ranges the protocol allows. Every value of these types is valid.
+namespace aedr.codec
+
+/// Coils or discrete inputs one read may ask for.
+pub type ReadCoilCount = u16 where self >= 1 && self <= 2000
+/// Coils one write may set.
+pub type WriteCoilCount = u16 where self >= 1 && self <= 1968
+/// Registers one read may ask for.
+pub type ReadRegisterCount = u16 where self >= 1 && self <= 125
+/// Registers one write may set.
+pub type WriteRegisterCount = u16 where self >= 1 && self <= 123
+/// A request function code. 128 to 255 mark exception responses and 0 is not valid.
+pub type FunctionCode = u8 where self >= 1 && self <= 127
+
+/// Why a range or a list of values was refused.
+@derive(Copy, Eq, Show)
+pub enum LimitError {
+    InvalidCount { count: u64 },
+    /// `address + count` passes 65536.
+    AddressOverflow { address: u16, count: u16 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReadCoilRange { priv address: u16, priv count: ReadCoilCount }
+
+@derive(Copy, Eq, Show)
+pub struct ReadRegisterRange { priv address: u16, priv count: ReadRegisterCount }
+
+@derive(Copy, Eq, Show)
+pub struct WriteCoilRange { priv address: u16, priv count: WriteCoilCount }
+
+@derive(Copy, Eq, Show)
+pub struct WriteRegisterRange { priv address: u16, priv count: WriteRegisterCount }
+
+priv fn check_end(address: u16, count: u16) fails { LimitError } {
+    if address.to_u64() + count.to_u64() > 65536 { fail LimitError.AddressOverflow { address, count } }
+}
+
+pub fn ReadCoilRange.new(address: u16, count: ReadCoilCount) -> ReadCoilRange fails { LimitError } {
+    check_end(address, count)?
+    ReadCoilRange { address, count }
+}
+pub fn ReadCoilRange.address(r: ReadCoilRange) -> u16 { r.address }
+pub fn ReadCoilRange.count(r: ReadCoilRange) -> ReadCoilCount { r.count }
+
+pub fn ReadRegisterRange.new(address: u16, count: ReadRegisterCount) -> ReadRegisterRange fails { LimitError } {
+    check_end(address, count)?
+    ReadRegisterRange { address, count }
+}
+pub fn ReadRegisterRange.address(r: ReadRegisterRange) -> u16 { r.address }
+pub fn ReadRegisterRange.count(r: ReadRegisterRange) -> ReadRegisterCount { r.count }
+
+pub fn WriteCoilRange.new(address: u16, count: WriteCoilCount) -> WriteCoilRange fails { LimitError } {
+    check_end(address, count)?
+    WriteCoilRange { address, count }
+}
+pub fn WriteCoilRange.address(r: WriteCoilRange) -> u16 { r.address }
+pub fn WriteCoilRange.count(r: WriteCoilRange) -> WriteCoilCount { r.count }
+
+pub fn WriteRegisterRange.new(address: u16, count: WriteRegisterCount) -> WriteRegisterRange fails { LimitError } {
+    check_end(address, count)?
+    WriteRegisterRange { address, count }
+}
+pub fn WriteRegisterRange.address(r: WriteRegisterRange) -> u16 { r.address }
+pub fn WriteRegisterRange.count(r: WriteRegisterRange) -> WriteRegisterCount { r.count }

@@ -1,0 +1,52 @@
+/// Coil and register values whose number fits the message that carries them.
+namespace aedr.codec
+
+/// Values to write, and where. The range's count is always the number of values.
+@derive(Eq, Show)
+pub struct CoilWrite { priv range: WriteCoilRange, priv values: Vec<bool> }
+
+@derive(Eq, Show)
+pub struct RegisterWrite { priv range: WriteRegisterRange, priv values: Vec<u16> }
+
+/// 1 to 2000 coils or discrete inputs that were read.
+@derive(Eq, Show)
+pub struct CoilValues { priv values: Vec<bool> }
+
+/// 1 to 125 registers that were read.
+@derive(Eq, Show)
+pub struct RegisterValues { priv values: Vec<u16> }
+
+/// `n` as a wire count. Lengths past `u16` become 0, which every count type refuses.
+priv fn wire_count(n: u64) -> u16 { if n <= 65535 { n.to_u16() } else { 0 } }
+
+pub fn CoilWrite.new(address: u16, move values: Vec<bool>) -> CoilWrite fails { LimitError } {
+    let n = values.len()
+    let .Some(count) = WriteCoilCount.check(wire_count(n)) else { fail LimitError.InvalidCount { count: n } }
+    let range = WriteCoilRange.new(address, count)?
+    CoilWrite { range, values: move values }
+}
+pub fn CoilWrite.range(w: CoilWrite) -> WriteCoilRange { w.range }
+pub fn CoilWrite.values(w: CoilWrite) -> [bool] { w.values.view_of() }
+
+pub fn RegisterWrite.new(address: u16, move values: Vec<u16>) -> RegisterWrite fails { LimitError } {
+    let n = values.len()
+    let .Some(count) = WriteRegisterCount.check(wire_count(n)) else { fail LimitError.InvalidCount { count: n } }
+    let range = WriteRegisterRange.new(address, count)?
+    RegisterWrite { range, values: move values }
+}
+pub fn RegisterWrite.range(w: RegisterWrite) -> WriteRegisterRange { w.range }
+pub fn RegisterWrite.values(w: RegisterWrite) -> [u16] { w.values.view_of() }
+
+pub fn CoilValues.new(move values: Vec<bool>) -> CoilValues fails { LimitError } {
+    let n = values.len()
+    if ReadCoilCount.check(wire_count(n)).is_none() { fail LimitError.InvalidCount { count: n } }
+    CoilValues { values: move values }
+}
+pub fn CoilValues.values(v: CoilValues) -> [bool] { v.values.view_of() }
+
+pub fn RegisterValues.new(move values: Vec<u16>) -> RegisterValues fails { LimitError } {
+    let n = values.len()
+    if ReadRegisterCount.check(wire_count(n)).is_none() { fail LimitError.InvalidCount { count: n } }
+    RegisterValues { values: move values }
+}
+pub fn RegisterValues.values(v: RegisterValues) -> [u16] { v.values.view_of() }

@@ -1,0 +1,110 @@
+/// Worked examples from the MODBUS Application Protocol Specification V1.1b3 (sections in the test
+/// names) and the MODBUS Messaging on TCP/IP Implementation Guide V1.0b.
+namespace aedr.codec
+
+/// `bytes` as a PDU; fails the test when they cannot be one.
+priv fn pdu_of(bytes: [u8]) -> Pdu fails { NotFound } {
+    let .Some(pdu) = Pdu.from_bytes(bytes) else { fail NotFound {} }
+    pdu
+}
+
+/// Checks both directions between a request and its bytes.
+priv fn request_is(request: Request, bytes: [u8]) needs { std.test.Asserts } fails { RequestError, NotFound } {
+    assert request.encode().bytes() == bytes
+    assert Request.decode(pdu_of(bytes)?)? == request
+}
+
+/// Checks both directions between a response to `request` and its bytes.
+priv fn response_is(request: Request, response: Response, bytes: [u8]) needs { std.test.Asserts } fails { ResponseError, NotFound } {
+    assert response.encode().bytes() == bytes
+    assert Response.decode(pdu_of(bytes)?, request)? == response
+}
+
+/// The first `count` coils of `bytes`, spelled out one bit at a time.
+priv fn bits(text: str) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..text.len() { if text.byte(i) != ' ' { out.push(text.byte(i) == '1') } }
+    out
+}
+
+test "6.1 read coils 20-38" {
+    let request = Request.ReadCoils(ReadCoilRange.new(19, 19)?)
+    request_is(request, [0x01, 0x00, 0x13, 0x00, 0x13])?
+    // CD 6B 05, lowest address first.
+    let values = CoilValues.new(bits("10110011 11010110 101"))?
+    response_is(request, .ReadCoils(move values), [0x01, 0x03, 0xCD, 0x6B, 0x05])?
+}
+
+test "6.2 read discrete inputs 197-218" {
+    let request = Request.ReadDiscreteInputs(ReadCoilRange.new(196, 22)?)
+    request_is(request, [0x02, 0x00, 0xC4, 0x00, 0x16])?
+    // AC DB 35, lowest address first.
+    let values = CoilValues.new(bits("00110101 11011011 101011"))?
+    response_is(request, .ReadDiscreteInputs(move values), [0x02, 0x03, 0xAC, 0xDB, 0x35])?
+}
+
+test "6.3 read holding registers 108-110" {
+    let request = Request.ReadHoldingRegisters(ReadRegisterRange.new(107, 3)?)
+    request_is(request, [0x03, 0x00, 0x6B, 0x00, 0x03])?
+    let values = RegisterValues.new([555, 0, 100])?
+    response_is(request, .ReadHoldingRegisters(move values), [0x03, 0x06, 0x02, 0x2B, 0x00, 0x00, 0x00, 0x64])?
+}
+
+test "6.4 read input register 9" {
+    let request = Request.ReadInputRegisters(ReadRegisterRange.new(8, 1)?)
+    request_is(request, [0x04, 0x00, 0x08, 0x00, 0x01])?
+    let values = RegisterValues.new([10])?
+    response_is(request, .ReadInputRegisters(move values), [0x04, 0x02, 0x00, 0x0A])?
+}
+
+test "6.5 write coil 173 on" {
+    let request = Request.WriteSingleCoil { address: 172, on: true }
+    request_is(request, [0x05, 0x00, 0xAC, 0xFF, 0x00])?
+    response_is(request, .WriteSingleCoil { address: 172, on: true }, [0x05, 0x00, 0xAC, 0xFF, 0x00])?
+}
+
+test "6.6 write register 2" {
+    let request = Request.WriteSingleRegister { address: 1, value: 3 }
+    request_is(request, [0x06, 0x00, 0x01, 0x00, 0x03])?
+    response_is(request, .WriteSingleRegister { address: 1, value: 3 }, [0x06, 0x00, 0x01, 0x00, 0x03])?
+}
+
+test "6.11 write 10 coils from coil 20" {
+    let request = Request.WriteMultipleCoils(CoilWrite.new(19, bits("10110011 10"))?)
+    request_is(request, [0x0F, 0x00, 0x13, 0x00, 0x0A, 0x02, 0xCD, 0x01])?
+    let range = WriteCoilRange.new(19, 10)?
+    response_is(request, .WriteMultipleCoils(range), [0x0F, 0x00, 0x13, 0x00, 0x0A])?
+}
+
+test "6.12 write registers 2-3" {
+    let request = Request.WriteMultipleRegisters(RegisterWrite.new(1, [0x000A, 0x0102])?)
+    request_is(request, [0x10, 0x00, 0x01, 0x00, 0x02, 0x04, 0x00, 0x0A, 0x01, 0x02])?
+    let range = WriteRegisterRange.new(1, 2)?
+    response_is(request, .WriteMultipleRegisters(range), [0x10, 0x00, 0x01, 0x00, 0x02])?
+}
+
+test "7 exception response to a read of coil 1185" {
+    let request = Request.ReadCoils(ReadCoilRange.new(0x04A1, 1)?)
+    request_is(request, [0x01, 0x04, 0xA1, 0x00, 0x01])?
+    response_is(request, .Exception { function: 1, code: .IllegalDataAddress }, [0x81, 0x02])?
+}
+
+test "messaging guide request frame for register 5" {
+    let bytes: Vec<u8> = [0x15, 0x01, 0x00, 0x00, 0x00, 0x06, 0xFF, 0x03, 0x00, 0x04, 0x00, 0x01]
+    let request = Request.ReadHoldingRegisters(ReadRegisterRange.new(4, 1)?)
+    let frame = Frame { transaction: 0x1501, unit: 0xFF, pdu: request.encode() }
+    assert frame.encode() == bytes
+    let back = Frame.decode(bytes)?
+    assert back == frame
+    assert Request.decode(back.pdu)? == request
+}
+
+test "exception codes keep their byte and only unnamed ones are unnamed" {
+    for n in 0..256u64 {
+        let byte = n.to_u8()
+        let code = ExceptionCode.from_u8(byte)
+        assert code.to_u8() == byte
+        let named = (n >= 1 && n <= 6) || n == 8 || n == 10 || n == 11
+        assert (code is .Unnamed(_)) == !named
+    }
+}

@@ -1,0 +1,7 @@
+/// `aedr.codec`: Modbus TCP frames and PDUs as plain data. No I/O, clock or randomness.
+Package {
+    name: "aedr.codec"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
