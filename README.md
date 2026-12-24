@@ -33,7 +33,7 @@ The client never repeats a request. Its errors say what is known:
 
 - `NotSent`: the server never got the request.
 - `NoReply`: a read got no usable answer. Asking again is safe.
-- `WriteOutcomeUnknown`: the write may or may not have happened. Read the values back before writing again.
+- `WriteOutcomeUnknown`: the write may or may not have happened. Read the values back before writing again, and keep checking: the old write may still arrive, even after a newer one.
 
 An exception response is not an error here: `call` returns it as a `Response`.
 

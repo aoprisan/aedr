@@ -1,0 +1,371 @@
+/// The real client, server and tank on a faulty network. A ledger under the server records every write
+/// that reached the tank, so what the client reports can be checked against what happened.
+///
+/// SimNet drops lose bytes for good, which TCP never does in the middle of a stream. So drops and
+/// partitions are never combined with short writes: whole frames go missing, not parts of them.
+namespace aedr.server
+
+priv service Ledger {
+    /// The setpoints written so far, in order.
+    fn writes() -> Vec<u16>;
+}
+
+/// Records the writes to the tank below it, and answers input registers from 1000 on by itself.
+priv layer Recorded: aedr.registers.RegisterMap, Ledger needs { aedr.registers.RegisterMap } {
+    let log: std.sync.Mutex<Vec<u16>> = new_log()
+
+    fn writes() -> Vec<u16> { log.with(|mut l: Vec<u16>| -> Vec<u16> { l.clone() }) }
+    fn read_holding_registers(unit: u8, range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+        aedr.registers.RegisterMap.read_holding_registers(unit, range)?
+    }
+    fn read_input_registers(_unit: u8, range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+        aedr.codec.RegisterValues.new([mark(range.address())]) catch { _ => fail aedr.codec.ExceptionCode.ServerDeviceFailure }
+    }
+    fn write_registers(unit: u8, write: aedr.codec.RegisterWrite) fails { aedr.codec.ExceptionCode } {
+        aedr.registers.RegisterMap.write_registers(unit, write)?
+        let value = write.values()[0]
+        log.with(|mut l: Vec<u16>| -> () { l.push(value) })
+    }
+}
+
+priv fn new_log() -> std.sync.Mutex<Vec<u16>> { std.sync.Mutex.new<Vec<u16>>([]) }
+
+/// What the ledger answers at `address`: different for every address.
+priv fn mark(address: u16) -> u16 { address ^ 0x5A5A }
+
+/// Every request is numbered. The number is in the request, so its answer cannot be mistaken.
+@derive(Copy, Eq, Show)
+priv enum Kind { Write, Read, ReadSetpoint }
+
+@derive(Copy)
+priv struct Asked {
+    id: aedr.session.RequestId,
+    kind: Kind,
+    number: u16,
+    at: u64,
+    /// How many writes had reached the tank when it was submitted.
+    writes_before: u64,
+    end: End,
+}
+
+@derive(Copy, Eq, Show)
+priv enum End { Open, Answered, NotSent, NoReply, Unknown }
+
+@derive(Copy, Eq, Show)
+priv enum Weather { Slow, Resets, Losses, Restarts }
+
+priv const TIMEOUT_NS: u64 = 200000000
+/// The longest the test keeps the client from polling.
+priv const TURN_NS: u64 = 20000000
+
+priv fn pick(n: u64) -> u64 needs { std.sim.TapeCtrl } { std.sim.TapeCtrl.pick(n) }
+
+priv fn request_for(kind: Kind, number: u16) -> aedr.codec.Request fails { aedr.codec.LimitError } {
+    match kind {
+        .Write => .WriteSingleRegister { address: 0, value: number },
+        .Read => .ReadInputRegisters(aedr.codec.ReadRegisterRange.new(1000 + number, 1)?),
+        .ReadSetpoint => .ReadHoldingRegisters(aedr.codec.ReadRegisterRange.new(0, 1)?),
+    }
+}
+
+/// Whether `response` answers this request, given every write so far.
+priv fn is_answer(a: Asked, response: aedr.codec.Response, writes: Vec<u16>) -> bool {
+    match (a.kind, response) {
+        (.Write, .WriteSingleRegister { address, value }) => address == 0 && value == a.number,
+        (.Read, .ReadInputRegisters(v)) => v.values() == [mark(1000 + a.number)],
+        (.ReadSetpoint, .ReadHoldingRegisters(v)) => {
+            // The latest write at some moment since it was submitted: an older one is a stale answer.
+            if v.values()[0] == 0 { return a.writes_before == 0 }
+            for at in 0..writes.len() {
+                if writes[at] == v.values()[0] { return at + 1 >= a.writes_before }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Records the end of a request. Returns what is wrong with it, or "".
+priv fn settle(mut asked: Vec<Asked>, end: aedr.session.Completion, writes: Vec<u16>) -> str needs { std.sys.Clock } {
+    for i in 0..asked.len() {
+        if asked[i].id == end.id {
+            let a = asked[i]
+            if a.end != .Open { return "ended twice" }
+            if std.sys.Clock.now() > a.at + TIMEOUT_NS + TURN_NS { return "ended long after its deadline" }
+            if end.result is .Err(.NotSent(cause) | .NoReply(cause) | .WriteOutcomeUnknown(cause)) {
+                // The network loses messages but never changes one.
+                if cause is .BadFrame(_) | .BadReply(_) | .WrongUnit { .. } { return "a good reply was refused" }
+            }
+            match end.result {
+                .Ok(response) => {
+                    if !is_answer(a, response, writes) { return "got another request's answer" }
+                    asked[i].end = .Answered
+                },
+                .Err(.NotSent(_)) => asked[i].end = .NotSent,
+                .Err(.NoReply(_)) => {
+                    if a.kind is .Write { return "a write ended as a read" }
+                    asked[i].end = .NoReply
+                },
+                .Err(.WriteOutcomeUnknown(_)) => {
+                    if !(a.kind is .Write) { return "a read ended as a write" }
+                    asked[i].end = .Unknown
+                },
+            }
+            return ""
+        }
+    }
+    "an end for no request"
+}
+
+/// Compares what the client reported with what reached the tank. Returns what is wrong, or "".
+priv fn audit(asked: Vec<Asked>, writes: Vec<u16>) -> str {
+    let last_answered: u64 = 0
+    for a in asked {
+        if a.end is .Open { return "a request never ended" }
+        if !(a.kind is .Write) { continue }
+        let count: u64 = 0
+        let place: u64 = 0
+        for at in 0..writes.len() {
+            if writes[at] == a.number {
+                count += 1
+                place = at + 1
+            }
+        }
+        if count > 1 { return "a write happened twice" }
+        if a.end is .NotSent && count != 0 { return "a write that was not sent happened" }
+        if a.end is .Answered {
+            if count != 1 { return "an answered write did not happen" }
+            if place < last_answered { return "answered writes happened out of order" }
+            last_answered = place
+        }
+    }
+    ""
+}
+
+/// How often each thing happened, to prove that the runs reach it.
+@derive(Copy, Show)
+priv struct Tally { answered: u64, not_sent: u64, no_reply: u64, unknown_happened: u64, unknown_did_not: u64 }
+
+priv fn faults_for(w: Weather) -> std.sim.NetFaults needs { std.sim.TapeCtrl } {
+    let delay = pick(3) * 10000000
+    let jitter = pick(3) * 40000000
+    match w {
+        .Slow => std.sim.NetFaults { base_delay_ns: delay, max_jitter_ns: 3 * jitter, short_io: true, eagain_one_in: 4 },
+        .Resets => std.sim.NetFaults { base_delay_ns: delay, max_jitter_ns: jitter, short_io: pick(2) == 1, reset_one_in: 12, connect_timeout_one_in: 4 },
+        .Losses => std.sim.NetFaults { base_delay_ns: delay, max_jitter_ns: jitter, drop_one_in: pick(2) * 6 },
+        .Restarts => std.sim.NetFaults { base_delay_ns: delay, max_jitter_ns: jitter },
+    }
+}
+
+priv fn stop(mut s: Option<Server>) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut s, .None)
+    if move old is .Some(server) { server.close() }
+}
+
+priv fn restart(mut s: Option<Server>) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    stop(mut s)
+    let fresh = Server.open(config())?
+    let old = std.mem.replace(mut s, .Some(move fresh))
+    if move old is .Some(server) { server.close() }
+}
+
+/// Lets the server work for up to `ns`, or just passes the time if there is none.
+priv fn run_server(mut s: Option<Server>, ns: i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, aedr.registers.RegisterMap } fails { std.sys.IoError }
+{
+    let held = std.mem.replace(mut s, .None)
+    let .Some(server) = move held else {
+        std.sys.Clock.sleep(std.time.Duration { ns })
+        return
+    }
+    let done = try server.poll(std.time.Duration { ns })
+    let empty = std.mem.replace(mut s, .Some(move server))
+    if move empty is .Some(other) { other.close() }
+    if done is .Err(e) { fail e }
+}
+
+/// One random run. Returns what went wrong, or "".
+priv fn storm(w: Weather, mut tally: Tally) -> str
+    needs {
+        std.sim.TapeCtrl, std.sim.NetCtrl,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, aedr.registers.RegisterMap, Ledger,
+    }
+    fails { std.sys.IoError, aedr.codec.LimitError }
+{
+    let s: Option<Server> = .None
+    defer { if move s is .Some(server) { server.close() } }
+    restart(mut s)?
+    let limits: Vec<aedr.session.InFlightLimit> = [1, 3, 16]
+    let c = aedr.client.Client.new(aedr.client.Config {
+        address: std.sys.SocketAddr.localhost(PORT),
+        max_in_flight: limits[pick(3)],
+        request_timeout: std.time.Duration { ns: TIMEOUT_NS.to_i64() },
+        connect_timeout: std.time.millis(100),
+        reconnect_delay_min: std.time.millis(5),
+        reconnect_delay_max: std.time.millis(40),
+    })
+    defer { let _ = c.close() }
+    let here = std.sim.Endpoint.loopback(0)
+    let there = std.sim.Endpoint.loopback(PORT)
+    let asked: Vec<Asked> = []
+    std.sim.Env.set_net_faults(faults_for(w))
+    for _ in 0..60 {
+        for _ in 0..pick(4) {
+            let number = (asked.len() + 1).to_u16()
+            let kind: Kind = match pick(4) { 0 => .Read, 1 => .ReadSetpoint, _ => .Write }
+            let at = std.sys.Clock.now()
+            if (try c.submit(255, request_for(kind, number)?)) is .Ok(id) {
+                asked.push(Asked { id, kind, number, at, writes_before: Ledger.writes().len(), end: .Open })
+            }
+        }
+        if pick(8) == 0 {
+            if w is .Losses {
+                // One direction or both, then healed.
+                match pick(4) {
+                    0 => std.sim.Env.partition(here, there),
+                    1 => std.sim.Env.partition(there, here),
+                    2 => std.sim.Env.partition_both(here, there),
+                    _ => std.sim.Env.heal_all(),
+                }
+            }
+            if w is .Restarts { if pick(2) == 0 { stop(mut s) } else { restart(mut s)? } }
+        }
+        run_server(mut s, (pick(2) * pick(TURN_NS)).to_i64())?
+        while c.poll(std.time.Duration { ns: pick(5000000).to_i64() }) is .Some(end) {
+            let wrong = settle(mut asked, end, Ledger.writes())
+            if wrong != "" { return wrong }
+        }
+    }
+    // The weather clears. Every request ends, and the client finds its way back by itself.
+    std.sim.Env.set_net_faults(std.sim.NetFaults {})
+    std.sim.Env.heal_all()
+    if s.is_none() { restart(mut s)? }
+    let end_of_run = std.sys.Clock.now() + 4 * TIMEOUT_NS
+    while std.sys.Clock.now() < end_of_run {
+        run_server(mut s, 1000000)?
+        while c.poll(std.time.millis(1)) is .Some(end) {
+            let wrong = settle(mut asked, end, Ledger.writes())
+            if wrong != "" { return wrong }
+        }
+    }
+    let number = (asked.len() + 1).to_u16()
+    let at = std.sys.Clock.now()
+    let last = try c.submit(255, request_for(.Write, number)?)
+    let .Ok(id) = last else { return "the client is still busy" }
+    asked.push(Asked { id, kind: .Write, number, at, writes_before: Ledger.writes().len(), end: .Open })
+    while asked[asked.len() - 1].end is .Open && std.sys.Clock.now() < at + 2 * TIMEOUT_NS {
+        run_server(mut s, 1000000)?
+        while c.poll(std.time.millis(1)) is .Some(end) {
+            let wrong = settle(mut asked, end, Ledger.writes())
+            if wrong != "" { return wrong }
+        }
+    }
+    if !(asked[asked.len() - 1].end is .Answered) { return "the client did not recover" }
+    let writes = Ledger.writes()
+    for a in asked {
+        match a.end {
+            .Answered => tally.answered += 1,
+            .NotSent => tally.not_sent += 1,
+            .NoReply => tally.no_reply += 1,
+            .Unknown => if writes.contains(a.number) { tally.unknown_happened += 1 } else { tally.unknown_did_not += 1 },
+            .Open => (),
+        }
+    }
+    audit(asked, writes)
+}
+
+/// What went wrong in a run, and the seed that repeats it.
+@derive(Show)
+priv struct Broken { seed: u64, why: str }
+
+/// Runs one seed.
+priv fn check_seed(w: Weather, seed: u64, mut tally: Tally)
+    needs {
+        std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, aedr.registers.RegisterMap, Ledger,
+    }
+    fails { std.sys.IoError, aedr.codec.LimitError, Broken }
+{
+    std.sim.Env.seed(seed)
+    let wrong = storm(w, mut tally)?
+    if wrong != "" { fail dbg(Broken { seed, why: wrong }) }
+    assert std.sim.NetCtrl.open_socket_count() == 0
+}
+
+priv fn no_tally() -> Tally { Tally { answered: 0, not_sent: 0, no_reply: 0, unknown_happened: 0, unknown_did_not: 0 } }
+
+test "slow and choppy networks" {
+    let t = no_tally()
+    for seed in 0..300u64 {
+        provide {
+            std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll,
+            aedr.tank.Simulated(aedr.tank.Config {}), Recorded,
+        } { check_seed(.Slow, seed, mut t)? }
+    }
+    assert t.answered > 1000 && t.not_sent > 100 && t.no_reply > 100 && t.unknown_happened > 100
+}
+
+test "connections that are reset" {
+    let t = no_tally()
+    for seed in 0..300u64 {
+        provide {
+            std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll,
+            aedr.tank.Simulated(aedr.tank.Config {}), Recorded,
+        } { check_seed(.Resets, seed, mut t)? }
+    }
+    assert t.answered > 1000 && t.not_sent > 100 && t.no_reply > 100 && t.unknown_happened > 100 && t.unknown_did_not > 100
+}
+
+test "lost messages and partitions" {
+    let t = no_tally()
+    for seed in 0..300u64 {
+        provide {
+            std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll,
+            aedr.tank.Simulated(aedr.tank.Config {}), Recorded,
+        } { check_seed(.Losses, seed, mut t)? }
+    }
+    assert t.answered > 1000 && t.not_sent > 100 && t.no_reply > 100 && t.unknown_happened > 100 && t.unknown_did_not > 100
+}
+
+test "a server that stops and starts" {
+    let t = no_tally()
+    for seed in 0..300u64 {
+        provide {
+            std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll,
+            aedr.tank.Simulated(aedr.tank.Config {}), Recorded,
+        } { check_seed(.Restarts, seed, mut t)? }
+    }
+    assert t.answered > 1000 && t.not_sent > 100 && t.no_reply > 100 && t.unknown_happened > 100 && t.unknown_did_not > 100
+}
+
+test "an unknown write can still happen after a newer one" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll,
+        aedr.tank.Simulated(aedr.tank.Config {}), Recorded,
+    } {
+        let s = Server.open(config())?
+        defer s.close()
+        let c = client(PORT)
+        defer { let _ = c.close() }
+        let _ = c.submit(1, request_for(.Write, 1)?)?
+        assert c.poll(std.time.millis(1)).is_none() && s.poll(std.time.millis(1))? == 1
+        assert c.poll(std.time.millis(1)).is_some()
+        // The next write takes seven seconds to arrive. The client gives up on it after five.
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 7000000000 })
+        let _ = c.submit(1, request_for(.Write, 2)?)?
+        assert c.poll(std.time.millis(1)).is_none()
+        std.sim.Env.set_net_faults(std.sim.NetFaults {})
+        let .Some(old) = c.poll(std.time.seconds(6)) else { assert false; return }
+        assert old.result == .Err(aedr.session.Error.WriteOutcomeUnknown(.TimedOut))
+        // A new connection carries a newer write, which is confirmed.
+        let _ = c.submit(1, request_for(.Write, 3)?)?
+        assert c.poll(std.time.millis(1)).is_none()
+        let _ = s.poll(std.time.millis(1))?
+        assert Ledger.writes() == [1, 3]
+        let .Some(new) = c.poll(std.time.millis(1)) else { assert false; return }
+        assert new.result.is_ok()
+        // Then the old one arrives.
+        let _ = s.poll(std.time.seconds(3))?
+        assert Ledger.writes() == [1, 3, 2]
+    }
+}

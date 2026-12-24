@@ -14,3 +14,5 @@ A request counts as possibly delivered once any of its bytes were offered to the
 `NotSent` can be trusted. `WriteOutcomeUnknown` is sometimes given for a write that certainly did not arrive, for example when the socket refused every byte.
 
 An exception response is a normal `Response`: the server answered. The application decides what to repeat, usually after reading the values back.
+
+Reading the values back shows what has happened so far, not what is still to come. The old write may still be on its way, and can land after a newer write that was confirmed. The client cannot prevent this, and a fault test shows it. An application should keep checking a value that matters.
