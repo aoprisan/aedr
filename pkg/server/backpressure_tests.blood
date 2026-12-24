@@ -1,0 +1,42 @@
+/// A client that does not read, over a real socket: only the kernel has buffers that fill up.
+namespace aedr.server
+
+test "a client that does not read is not read from either" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, aedr.tank.Simulated(aedr.tank.Config {}) } {
+        let s = Server.open(Config { address: std.sys.SocketAddr.localhost(0) })?
+        defer s.close()
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()?), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        std.sys.Net.set_nonblocking(c, true)?
+        // Every request is a read of the four holding registers, which has a longer response.
+        let request: Vec<u8> = [0, 1, 0, 0, 0, 6, 1, 3, 0, 0, 0, 4]
+        let block: Vec<u8> = []
+        for _ in 0..5000 { block.push_bytes(request) }
+        // Sends until neither side can move. A server that read on would never let this end.
+        let sent: u64 = 0
+        let answered: u64 = 0
+        let stuck: u64 = 0
+        while stuck < 20 && sent < 200000000 {
+            let count = std.sys.Net.send_vectored2(c, block.view_of()[sent % 12..], []) ?? 0
+            let more = s.poll(std.time.millis(1))?
+            sent += count
+            answered += more
+            if count + more == 0 { stuck += 1 } else { stuck = 0 }
+        }
+        assert stuck == 20 && s.connections[0].blocked
+        assert s.connections[0].out.len() < UNSENT_LIMIT + 260
+        assert s.connections[0].decoder.pending() <= READ_SIZE + 260
+        // Reading again lets every whole request through.
+        let response: Vec<u8> = [0, 1, 0, 0, 0, 11, 1, 3, 8, 0, 0, 0, 100, 0, 100, 3, 132]
+        let got: u64 = 0
+        let end = std.sys.Clock.now() + 20000000000
+        while got < sent / 12 * 17 && std.sys.Clock.now() < end {
+            let bytes = std.bytes.Bytes.new()
+            let count = std.sys.Net.recv_upto(c, mut bytes, 65536) ?? 0
+            for i in 0..count { assert bytes.view_of()[i] == response[(got + i) % 17] }
+            got += count
+            answered += s.poll(std.time.millis(0))?
+        }
+        assert got == sent / 12 * 17 && answered == sent / 12
+    }
+}

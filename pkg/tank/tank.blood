@@ -1,0 +1,111 @@
+/// A tank that a pump fills and an outlet valve drains. Flows change at once and nothing is lost.
+namespace aedr.tank
+
+/// A level in tenths of a percent.
+pub type PerMille = u16 where self <= 1000
+pub type Litres = u32 where self >= 1 && self <= 1000000
+
+/// Tenths of a litre per second.
+pub type Flow = u16 where self >= 1
+
+/// Volumes are counted in units of 1e-10 L, which is what a flow of 1 moves in a nanosecond.
+priv const UNITS_PER_LITRE: u64 = 10000000000
+
+@derive(Copy)
+pub struct Config {
+    pub capacity: Litres = 1000,
+    pub pump_rating: Flow = 100,
+    /// What the open valve lets out.
+    pub outlet_flow: Flow = 50,
+    pub level: PerMille = 500,
+}
+
+/// Flows are what really moves, in tenths of a litre per second.
+@derive(Copy, Eq, Show)
+pub struct State {
+    pub level: PerMille,
+    pub inflow: u16,
+    pub outflow: u16,
+    pub valve_open: bool,
+}
+
+/// Times are nanoseconds on any one monotonic clock.
+pub struct Tank {
+    priv config: Config,
+    priv volume: u64,
+    priv updated: u64,
+    /// The holding registers as they were written, even beyond the limits.
+    priv setpoint: u16,
+    priv inflow_limit: u16,
+    priv lowest: u16,
+    priv highest: u16,
+    priv valve_open: bool,
+}
+
+/// A tank with the pump and valve off, and level limits of 10% and 90%.
+pub fn Tank.new(move config: Config, now: u64) -> Tank {
+    let volume = per_mille(config, config.level)
+    let inflow_limit = config.pump_rating
+    Tank {
+        config: move config,
+        volume,
+        updated: now,
+        setpoint: 0,
+        inflow_limit,
+        lowest: 100,
+        highest: 900,
+        valve_open: false,
+    }
+}
+
+/// The volume at a level. A level over 1000 counts as full.
+priv fn per_mille(c: Config, level: u16) -> u64 {
+    c.capacity.to_u64() * (UNITS_PER_LITRE / 1000) * std.num.min(level.to_u64(), 1000)
+}
+
+/// What flows in and out at the current volume.
+priv fn flows(t: Tank) -> (u16, u16) {
+    let rating: u16 = t.config.pump_rating
+    let inflow = std.num.min(t.setpoint, std.num.min(t.inflow_limit, rating))
+    let outflow: u16 = if t.valve_open { t.config.outlet_flow } else { 0 }
+    let low = per_mille(t.config, t.lowest)
+    let high = per_mille(t.config, t.highest)
+    if t.volume > high { inflow = 0 }
+    if t.volume < low { outflow = 0 }
+    // Exactly at a limit, one flow can only make up for the other.
+    if t.volume == high { inflow = std.num.min(inflow, outflow) }
+    if t.volume == low { outflow = std.num.min(outflow, inflow) }
+    (inflow, outflow)
+}
+
+/// Moves the tank on to `now`. A time before the last one changes nothing.
+pub fn Tank.advance(mut t: Tank, now: u64) {
+    let left = std.u64.saturating_sub(now, t.updated)
+    t.updated = std.num.max(now, t.updated)
+    let low = per_mille(t.config, t.lowest)
+    let high = per_mille(t.config, t.highest)
+    // The flows only change where the volume meets a limit, so this runs at most three times.
+    while left > 0 {
+        let (inflow, outflow) = flows(t)
+        if inflow == outflow { return }
+        let rising = inflow > outflow
+        let net = if rising { inflow - outflow } else { outflow - inflow }.to_u64()
+        let room: Option<u64> = .None
+        for stop in [low, high] {
+            let distance = if rising { std.u64.saturating_sub(stop, t.volume) } else { std.u64.saturating_sub(t.volume, stop) }
+            if distance > 0 { room = .Some(std.num.min(distance, room ?? distance)) }
+        }
+        let moved = std.num.min(std.u64.saturating_mul(net, left), room ?? 0)
+        t.volume = if rising { t.volume + moved } else { t.volume - moved }
+        if moved == 0 { return }
+        left -= std.num.max(moved / net, 1)
+    }
+}
+
+/// The tank as of the last `advance`.
+pub fn Tank.state(t: Tank) -> State {
+    let (inflow, outflow) = flows(t)
+    // The volume never passes the capacity, so this constructor's check always holds.
+    let level = PerMille((t.volume / per_mille(t.config, 1)).to_u16())
+    State { level, inflow, outflow, valve_open: t.valve_open }
+}

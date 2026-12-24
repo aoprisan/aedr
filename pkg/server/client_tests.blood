@@ -1,0 +1,81 @@
+/// `aedr.client` against this server and the simulated tank.
+namespace aedr.server
+
+priv fn client(port: u16) -> aedr.client.Client {
+    aedr.client.Client.new(aedr.client.Config {
+        address: std.sys.SocketAddr.localhost(port),
+        max_in_flight: 16,
+        request_timeout: std.time.seconds(5),
+    })
+}
+
+/// Requests of every function, with what a fresh tank answers.
+priv fn conversation() -> Vec<(aedr.codec.Request, aedr.codec.Response)> fails { aedr.codec.LimitError } {
+    [
+        (.ReadInputRegisters(aedr.codec.ReadRegisterRange.new(0, 3)?), .ReadInputRegisters(aedr.codec.RegisterValues.new([500, 0, 0])?)),
+        (.WriteMultipleRegisters(aedr.codec.RegisterWrite.new(2, [500, 500])?), .WriteMultipleRegisters(aedr.codec.WriteRegisterRange.new(2, 2)?)),
+        (.ReadDiscreteInputs(aedr.codec.ReadCoilRange.new(0, 2)?), .ReadDiscreteInputs(aedr.codec.CoilValues.new([true, true])?)),
+        (.WriteSingleRegister { address: 0, value: 40 }, .WriteSingleRegister { address: 0, value: 40 }),
+        (.ReadHoldingRegisters(aedr.codec.ReadRegisterRange.new(0, 4)?), .ReadHoldingRegisters(aedr.codec.RegisterValues.new([40, 100, 500, 500])?)),
+        (.WriteSingleCoil { address: 0, on: true }, .WriteSingleCoil { address: 0, on: true }),
+        // At the highest level, the pump only makes up for the valve.
+        (.ReadInputRegisters(aedr.codec.ReadRegisterRange.new(0, 3)?), .ReadInputRegisters(aedr.codec.RegisterValues.new([500, 40, 40])?)),
+        (.WriteMultipleCoils(aedr.codec.CoilWrite.new(0, [false])?), .WriteMultipleCoils(aedr.codec.WriteCoilRange.new(0, 1)?)),
+        (.ReadCoils(aedr.codec.ReadCoilRange.new(0, 1)?), .ReadCoils(aedr.codec.CoilValues.new([false])?)),
+        (.ReadCoils(aedr.codec.ReadCoilRange.new(0, 2)?), .Exception { function: 1, code: .IllegalDataAddress }),
+    ]
+}
+
+test "every function works from client to tank, on a poor network" {
+    for seed in 0..20u64 {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, aedr.tank.Simulated(aedr.tank.Config {}) } {
+            std.sim.Env.seed(seed)
+            let s = Server.open(config())?
+            defer s.close()
+            let c = client(PORT)
+            defer { let _ = c.close() }
+            std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 3, base_delay_ns: 1000, max_jitter_ns: 1000 })
+            let talk = conversation()?
+            for (request, _) in talk { let _ = c.submit(255, request.clone())? }
+            let done: u64 = 0
+            for _ in 0..3000 {
+                if done == talk.len() { break }
+                let _ = s.poll(std.time.Duration { ns: 1000 })?
+                while c.poll(std.time.millis(0)) is .Some(end) {
+                    let (_, want) = talk[done]
+                    assert end.result == .Ok(want.clone())
+                    done += 1
+                }
+            }
+            assert done == talk.len()
+        }
+    }
+}
+
+/// Runs the conversation over a real socket.
+priv fn talk_to(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let c = client(port)
+    defer { let _ = c.close() }
+    let talk = conversation() ?? []
+    for (request, want) in talk {
+        if (try c.call(1, request.clone())) != .Ok(want.clone()) { return false }
+    }
+    !talk.is_empty()
+}
+
+test "client, server and tank work over real sockets" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, aedr.tank.Simulated(aedr.tank.Config {}) } {
+        let s = Server.open(Config { address: std.sys.SocketAddr.localhost(0) })?
+        defer s.close()
+        let port = s.port()?
+        let good = false
+        let answered: u64 = 0
+        scope {
+            let talker = fork { talk_to(port) }
+            let end = std.sys.Clock.now() + 10000000000
+            while answered < 10 && std.sys.Clock.now() < end { answered += s.poll(std.time.millis(100)) ?? 0 }
+            good = std.tasks.Task.join_ok<bool>(move talker)
+        }
+        assert good && answered == 10
+    }
+}

@@ -1,0 +1,7 @@
+/// `aedr.registers`: the service an application provides to answer Modbus requests.
+Package {
+    name: "aedr.registers"
+    src: "."
+    caps: []
+    deps: [Dep { name: "aedr.codec" }]
+}

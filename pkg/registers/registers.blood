@@ -1,0 +1,77 @@
+/// What a server asks its application, and how the answers become responses.
+namespace aedr.registers
+
+/// The four Modbus tables. A failure is sent to the client as an exception response.
+///
+/// An operation that a layer leaves out answers `IllegalFunction`. A write must happen completely or
+/// not at all. Writes of a single coil or register arrive as writes of one value.
+pub service RegisterMap {
+    fn read_coils(_unit: u8, _range: aedr.codec.ReadCoilRange) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+        fail aedr.codec.ExceptionCode.IllegalFunction
+    }
+    fn read_discrete_inputs(_unit: u8, _range: aedr.codec.ReadCoilRange) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+        fail aedr.codec.ExceptionCode.IllegalFunction
+    }
+    fn read_holding_registers(_unit: u8, _range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+        fail aedr.codec.ExceptionCode.IllegalFunction
+    }
+    fn read_input_registers(_unit: u8, _range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+        fail aedr.codec.ExceptionCode.IllegalFunction
+    }
+    fn write_coils(_unit: u8, _write: aedr.codec.CoilWrite) fails { aedr.codec.ExceptionCode } {
+        fail aedr.codec.ExceptionCode.IllegalFunction
+    }
+    fn write_registers(_unit: u8, _write: aedr.codec.RegisterWrite) fails { aedr.codec.ExceptionCode } {
+        fail aedr.codec.ExceptionCode.IllegalFunction
+    }
+}
+
+/// The response to one request, or `.None` when its function code allows none.
+pub fn answer(unit: u8, pdu: aedr.codec.Pdu) -> Option<aedr.codec.Response> needs { RegisterMap } {
+    let request = aedr.codec.Request.decode(pdu) catch { e => return e.exception() }
+    let result = try ask(unit, request)
+    match move result {
+        .Ok(response) => .Some(move response),
+        .Err(code) => .Some(aedr.codec.Response.Exception { function: request.function(), code }),
+    }
+}
+
+priv fn ask(unit: u8, request: aedr.codec.Request) -> aedr.codec.Response
+    needs { RegisterMap } fails { aedr.codec.ExceptionCode }
+{
+    match request {
+        .ReadCoils(range) => .ReadCoils(all_coils(RegisterMap.read_coils(unit, range)?, range)?),
+        .ReadDiscreteInputs(range) => .ReadDiscreteInputs(all_coils(RegisterMap.read_discrete_inputs(unit, range)?, range)?),
+        .ReadHoldingRegisters(range) => .ReadHoldingRegisters(all_registers(RegisterMap.read_holding_registers(unit, range)?, range)?),
+        .ReadInputRegisters(range) => .ReadInputRegisters(all_registers(RegisterMap.read_input_registers(unit, range)?, range)?),
+        .WriteSingleCoil { address, on } => {
+            let write = aedr.codec.CoilWrite.new(address, [on]) catch { _ => fail aedr.codec.ExceptionCode.ServerDeviceFailure }
+            RegisterMap.write_coils(unit, write)?
+            .WriteSingleCoil { address, on }
+        },
+        .WriteSingleRegister { address, value } => {
+            let write = aedr.codec.RegisterWrite.new(address, [value]) catch { _ => fail aedr.codec.ExceptionCode.ServerDeviceFailure }
+            RegisterMap.write_registers(unit, write)?
+            .WriteSingleRegister { address, value }
+        },
+        .WriteMultipleCoils(write) => {
+            RegisterMap.write_coils(unit, write)?
+            .WriteMultipleCoils(write.range())
+        },
+        .WriteMultipleRegisters(write) => {
+            RegisterMap.write_registers(unit, write)?
+            .WriteMultipleRegisters(write.range())
+        },
+    }
+}
+
+/// `v`, if the application returned as many values as were asked for.
+priv fn all_coils(move v: aedr.codec.CoilValues, range: aedr.codec.ReadCoilRange) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+    if v.values().len() != range.count().to_u64() { fail aedr.codec.ExceptionCode.ServerDeviceFailure }
+    v
+}
+
+priv fn all_registers(move v: aedr.codec.RegisterValues, range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+    if v.values().len() != range.count().to_u64() { fail aedr.codec.ExceptionCode.ServerDeviceFailure }
+    v
+}

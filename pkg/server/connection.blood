@@ -1,0 +1,110 @@
+/// One client's connection: requests in, responses out, in order.
+namespace aedr.server
+
+/// Most bytes one read takes.
+priv const READ_SIZE: u64 = 4096
+/// No further request is answered while this many bytes of responses wait to be sent.
+priv const UNSENT_LIMIT: u64 = 4096
+
+priv linear struct Connection {
+    fd: std.os.Fd,
+    token: u64,
+    /// When it was accepted or last had a whole request.
+    used: u64,
+    decoder: aedr.codec.Decoder,
+    /// Responses, and how much of them was sent.
+    out: Vec<u8>,
+    sent: u64,
+    /// The stream cannot be read any further. It is closed once `out` is sent.
+    ending: bool,
+    /// The poller is waiting for room to send, not for requests.
+    blocked: bool,
+}
+
+priv fn open_connection(move fd: std.os.Fd, token: u64, now: u64) -> Connection {
+    Connection { fd: move fd, token, used: now, decoder: aedr.codec.Decoder.new(), out: [], sent: 0, ending: false, blocked: false }
+}
+
+priv fn close_connection(move c: Connection) needs { std.sys.Net } {
+    let Connection { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool {
+    e.kind is .WouldBlock || e.kind == .Other { code: std.os.EAGAIN }
+}
+
+/// Answers what has arrived, up to one read. Gives how many requests it answered, and false once the
+/// connection should be closed.
+///
+/// Nothing is read while responses wait to be sent, so a client that does not read its responses
+/// cannot make them pile up.
+priv fn serve_connection(mut c: Connection) -> (u64, bool)
+    needs { std.sys.Net, std.sys.Clock, aedr.registers.RegisterMap }
+{
+    let answered: u64 = 0
+    let has_read = false
+    loop {
+        if !flush(mut c) { return (answered, false) }
+        if !c.out.is_empty() { return (answered, true) }
+        if c.ending { return (answered, false) }
+        answered += answer_pending(mut c)
+        if !c.out.is_empty() || c.ending { continue }
+        if has_read { return (answered, true) }
+        has_read = true
+        let input = std.bytes.Bytes.new()
+        let count = std.sys.Net.recv_upto(c.fd, mut input, READ_SIZE) catch {
+            e => return (answered, would_block(e) || e.is_interrupted())
+        }
+        if count == 0 { return (answered, false) }
+        c.decoder.push(input.view_of())
+    }
+}
+
+/// Answers the whole requests that were read, as far as the limit on unsent responses allows.
+priv fn answer_pending(mut c: Connection) -> u64 needs { std.sys.Clock, aedr.registers.RegisterMap } {
+    let answered: u64 = 0
+    while c.out.len() < UNSENT_LIMIT {
+        let next = try c.decoder.next()
+        let .Ok(more) = next else {
+            c.ending = true
+            return answered
+        }
+        let .Some(frame) = more else { return answered }
+        c.used = std.sys.Clock.now()
+        let .Some(response) = aedr.registers.answer(frame.unit, frame.pdu) else {
+            c.ending = true
+            return answered
+        }
+        let reply = aedr.codec.Frame { transaction: frame.transaction, unit: frame.unit, pdu: response.encode() }
+        c.out.push_bytes(reply.encode())
+        answered += 1
+    }
+    answered
+}
+
+/// Sends what it can. False once the connection is gone.
+priv fn flush(mut c: Connection) -> bool needs { std.sys.Net } {
+    while c.sent < c.out.len() {
+        let count = std.sys.Net.send_vectored2(c.fd, c.out.view_of()[c.sent..], []) catch {
+            e => {
+                if e.is_interrupted() { continue }
+                return would_block(e)
+            }
+        }
+        if count == 0 { return true }
+        c.sent += count
+    }
+    c.out.clear()
+    c.sent = 0
+    true
+}
+
+/// Waits for room to send if responses are unsent, and for requests otherwise. False if it cannot.
+priv fn watch(mut poller: std.sys.Poller, mut c: Connection) -> bool needs { std.sys.Poll } {
+    let blocked = !c.out.is_empty()
+    if blocked == c.blocked { return true }
+    c.blocked = blocked
+    let interest = std.sys.Interest.of(if blocked { .Writable } else { .Readable })
+    (try std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: c.token }, interest)).is_ok()
+}
