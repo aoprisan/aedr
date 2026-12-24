@@ -59,4 +59,6 @@ Needs Blood 0.0.22 and Clang 16 or newer.
 blood check && blood test && tools/check-purity.sh
 ```
 
+The tests include random network faults and a [model of the client](docs/adr/0017-client-model.md), checked in every order of events for a small number of requests.
+
 The design decisions are in [`docs/adr`](docs/adr). The behavior follows the public [Modbus specifications](https://www.modbus.org/).
