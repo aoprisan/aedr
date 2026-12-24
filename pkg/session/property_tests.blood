@@ -2,6 +2,7 @@
 namespace aedr.session
 
 /// What the test knows about a request. Its register address is unique, and so is its answer.
+@derive(Copy)
 priv struct Expected { id: RequestId, write: bool, offered: bool, ended: bool }
 
 /// The answer this server gives to the request for `address`.

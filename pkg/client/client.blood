@@ -6,7 +6,6 @@ priv const READ_SIZE: u64 = 4096
 priv const READS_PER_TURN: u64 = 16
 
 /// Where to connect and how long to wait. A delay under 1 ms counts as 1 ms.
-@derive(Copy)
 pub struct Config {
     pub address: std.sys.SocketAddr,
     /// Requests that may be unfinished at once. Some devices handle only one.
