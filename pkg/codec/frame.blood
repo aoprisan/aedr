@@ -42,15 +42,23 @@ pub fn Frame.encode(f: Frame) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// The size of the frame that starts `bytes`, or `.None` until its length field is here. Fails as
+/// soon as the bytes present show a bad header.
+priv fn frame_size(bytes: [u8]) -> Option<u64> fails { FrameError } {
+    if bytes.len() < 4 { return .None }
+    let protocol = word_at(bytes, 2)
+    if protocol != 0 { fail FrameError.InvalidProtocol { protocol } }
+    if bytes.len() < 6 { return .None }
+    let length = word_at(bytes, 4)
+    if length < 2 || length > 254 { fail FrameError.InvalidLength { length } }
+    .Some(6 + length.to_u64())
+}
+
 /// Reads `bytes` as exactly one frame.
 pub fn Frame.decode(bytes: [u8]) -> Frame fails { FrameError } {
     let actual = bytes.len()
     if actual < 7 { fail FrameError.Truncated { expected: 7, actual } }
-    let protocol = word_at(bytes, 2)
-    if protocol != 0 { fail FrameError.InvalidProtocol { protocol } }
-    let length = word_at(bytes, 4)
-    if length < 2 || length > 254 { fail FrameError.InvalidLength { length } }
-    let expected = 6 + length.to_u64()
+    let .Some(expected) = frame_size(bytes)? else { fail FrameError.Truncated { expected: 7, actual } }
     if actual < expected { fail FrameError.Truncated { expected, actual } }
     if actual > expected { fail FrameError.TrailingBytes { expected, actual } }
     Frame { transaction: word_at(bytes, 0), unit: bytes[6], pdu: Pdu { bytes: bytes[7..].to_vec() } }

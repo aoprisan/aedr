@@ -4,7 +4,7 @@ A Modbus TCP library in pure [Blood](https://github.com/anomalyco/blood).
 
 > **Experimental. Not for controlling real equipment.**
 
-Only the codec exists so far: `aedr.codec` reads and writes Modbus TCP frames, functions 01 to 06, 15 and 16, and exception responses. It does no I/O.
+Only the codec exists so far: `aedr.codec` reads and writes Modbus TCP frames, functions 01 to 06, 15 and 16, and exception responses. Its `Decoder` takes frames out of a byte stream, however it was split. It does no I/O.
 
 ```blood
 let range = aedr.codec.ReadRegisterRange.new(107, 3)?
