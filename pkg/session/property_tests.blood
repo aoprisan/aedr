@@ -1,0 +1,105 @@
+/// Random runs against a server that delays, repeats, reorders, drops and invents replies.
+namespace aedr.session
+
+/// What the test knows about a request. Its register address is unique, and so is its answer.
+priv struct Expected { id: RequestId, write: bool, offered: bool, ended: bool }
+
+/// The answer this server gives to the request for `address`.
+priv fn answer_to(address: u16, write: bool) -> aedr.codec.Response fails { aedr.codec.LimitError } {
+    if write { return written(address) }
+    value(address)?
+}
+
+/// Checks a completion against what was asked and marks it. False if it is wrong or not the first.
+priv fn settle(mut known: Vec<Expected>, c: Completion) -> bool fails { aedr.codec.LimitError } {
+    for i in 0..known.len() {
+        if known[i].id == c.id {
+            if known[i].ended { return false }
+            known[i].ended = true
+            return match c.result {
+                .Ok(response) => known[i].offered && response == answer_to(i.to_u16(), known[i].write)?,
+                .Err(.NotSent(_)) => !known[i].offered,
+                .Err(.NoReply(_)) => known[i].offered && !known[i].write,
+                .Err(.WriteOutcomeUnknown(_)) => known[i].offered && known[i].write,
+            }
+        }
+    }
+    false
+}
+
+/// One random run. True when every request ended exactly once with the right kind of result.
+priv fn run(mut t: std.Tape) -> bool fails { aedr.codec.LimitError, aedr.codec.FrameError, aedr.codec.RequestError } {
+    let limits: Vec<InFlightLimit> = [1, 2, 5, 16]
+    let s = Session.new(limits[t.pick(4)], 50)
+    let known: Vec<Expected> = []
+    let now: u64 = 0
+    // What the server has read of the current frame, and replies it may send, now or again.
+    let inbox: Vec<u8> = []
+    let replies: Vec<Vec<u8>> = []
+    for _ in 0..t.uint_span(1, 80) {
+        let action = t.pick(12)
+        if action < 3 {
+            let write = t.bool()
+            let address = known.len().to_u16()
+            let request = if write { aedr.codec.Request.WriteSingleRegister { address, value: 7 } } else { read(address)? }
+            if (try s.submit(now, 1, move request)) is .Ok(id) {
+                known.push(Expected { id, write, offered: false, ended: false })
+            }
+        } else if action < 6 {
+            if s.start_output() {
+                let part = s.output().to_vec()
+                let count = if t.bool() { part.len() } else { t.uint_span(0, part.len()) }
+                // The address says which request this is, once the server has the whole frame.
+                if inbox.is_empty() { mark_offered(mut known, part) }
+                for i in 0..count { inbox.push(part[i]) }
+                s.sent(count)
+                if inbox.len() == 12 {
+                    let frame = aedr.codec.Frame.decode(inbox)?
+                    let address = match aedr.codec.Request.decode(frame.pdu)? {
+                        .WriteSingleRegister { address, .. } => address,
+                        .ReadHoldingRegisters(q) => q.address(),
+                        _ => return false,
+                    }
+                    replies.push(reply(frame.transaction, 1, answer_to(address, known[address.to_u64()].write)?))
+                    inbox.clear()
+                }
+            }
+        } else if action < 9 {
+            // Replies stay available, so later picks repeat them.
+            if replies.len() > 0 { s.received(replies[t.pick(replies.len())]) }
+        } else if action == 9 {
+            now += t.uint_span(1, 40)
+            s.expire(now)
+        } else if action == 10 {
+            match s.link() {
+                .Connect => if t.pick(3) == 0 { s.refused() } else { s.opened() },
+                .Close => s.lost(.Disconnected),
+                .Keep => if t.pick(4) == 0 { s.lost(.Disconnected) },
+                .Idle => (),
+            }
+            if !(s.link() is .Keep) {
+                inbox.clear()
+                replies.clear()
+            }
+        } else if t.pick(6) == 0 {
+            s.received([0, 0, 9, 9])
+        } else {
+            // A reply to an id that may not exist yet.
+            s.received(reply(60000 + t.pick(99).to_u16(), 1, written(0)))
+        }
+        if s.pending.len() + s.done.len() > s.limit.to_u64() { return false }
+        while s.next_completion() is .Some(c) { if !settle(mut known, c)? { return false } }
+    }
+    for c in Session.finish_all(move s) { if !settle(mut known, c)? { return false } }
+    for k in known { if !k.ended { return false } }
+    true
+}
+
+/// `part` starts a frame: marks its request as offered.
+priv fn mark_offered(mut known: Vec<Expected>, part: [u8]) {
+    if part.len() == 12 { known[part[8].to_u64() * 256 + part[9].to_u64()].offered = true }
+}
+
+test "every request ends once with its own answer" {
+    verify.property(name: "session_runs", seed: 9, trials: 3000) { mut t => run(mut t) ?? false }
+}

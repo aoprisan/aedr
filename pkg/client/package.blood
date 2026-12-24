@@ -1,0 +1,11 @@
+/// `aedr.client`: a Modbus TCP client over `std.sys` Net, Poll and Clock.
+Package {
+    name: "aedr.client"
+    src: "."
+    caps: [.Net, .Clock]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "aedr.codec" }
+        Dep { name: "aedr.session" }
+    ]
+}

@@ -1,0 +1,9 @@
+/// `aedr.session`: the client's rules without its I/O. It is given bytes and the time, and says what
+/// to send and how each request ended.
+Package {
+    name: "aedr.session"
+    src: "."
+    caps: []
+    deps: [Dep { name: "aedr.codec" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
