@@ -1,0 +1,73 @@
+/// The registers that `interop/check.py` expects on both servers.
+///
+/// Units 1 and 2 have all four tables, with a gap at addresses 1008 to 1999. The coils and holding
+/// registers start at zero. The other two tables are read-only and follow from address and unit.
+namespace aedr.interop
+
+priv struct Tables { coils: Vec<bool>, holding: Vec<u16> }
+
+priv fn empty_tables() -> Tables {
+    let t = Tables { coils: [], holding: [] }
+    for _ in 0..65536u64 {
+        t.coils.push(false)
+        t.holding.push(0)
+    }
+    t
+}
+
+priv fn pattern(unit: u8, address: u64) -> u16 { ((address * 31 + unit.to_u64() * 7) % 65536).to_u16() }
+
+priv fn check_range(unit: u8, address: u16, count: u64) fails { aedr.codec.ExceptionCode } {
+    if unit != 1 && unit != 2 { fail .GatewayTargetFailedToRespond }
+    let first = address.to_u64()
+    if first < 2000 && first + count > 1008 { fail .IllegalDataAddress }
+}
+
+priv fn coil_values(move v: Vec<bool>) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+    aedr.codec.CoilValues.new(move v) catch { _ => fail .ServerDeviceFailure }
+}
+
+priv fn register_values(move v: Vec<u16>) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+    aedr.codec.RegisterValues.new(move v) catch { _ => fail .ServerDeviceFailure }
+}
+
+priv layer Memory: aedr.registers.RegisterMap {
+    let units: std.sync.Mutex<Vec<Tables>> = std.sync.Mutex.new<Vec<Tables>>([empty_tables(), empty_tables()])
+
+    fn read_coils(unit: u8, range: aedr.codec.ReadCoilRange) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+        let (from, count) = (range.address().to_u64(), range.count().to_u64())
+        check_range(unit, range.address(), count)?
+        coil_values(units.with(|mut u: Vec<Tables>| -> Vec<bool> { u[unit.to_u64() - 1].coils.slice(from, from + count) }))?
+    }
+    fn read_discrete_inputs(unit: u8, range: aedr.codec.ReadCoilRange) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+        check_range(unit, range.address(), range.count().to_u64())?
+        let out: Vec<bool> = []
+        for i in 0..range.count().to_u64() { out.push(pattern(unit, range.address().to_u64() + i) % 3 == 0) }
+        coil_values(move out)?
+    }
+    fn read_holding_registers(unit: u8, range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+        let (from, count) = (range.address().to_u64(), range.count().to_u64())
+        check_range(unit, range.address(), count)?
+        register_values(units.with(|mut u: Vec<Tables>| -> Vec<u16> { u[unit.to_u64() - 1].holding.slice(from, from + count) }))?
+    }
+    fn read_input_registers(unit: u8, range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+        check_range(unit, range.address(), range.count().to_u64())?
+        let out: Vec<u16> = []
+        for i in 0..range.count().to_u64() { out.push(pattern(unit, range.address().to_u64() + i)) }
+        register_values(move out)?
+    }
+    fn write_coils(unit: u8, write: aedr.codec.CoilWrite) fails { aedr.codec.ExceptionCode } {
+        let from = write.range().address().to_u64()
+        check_range(unit, write.range().address(), write.values().len())?
+        units.with(|mut u: Vec<Tables>| -> () {
+            for i in 0..write.values().len() { u[unit.to_u64() - 1].coils[from + i] = write.values()[i] }
+        })
+    }
+    fn write_registers(unit: u8, write: aedr.codec.RegisterWrite) fails { aedr.codec.ExceptionCode } {
+        let from = write.range().address().to_u64()
+        check_range(unit, write.range().address(), write.values().len())?
+        units.with(|mut u: Vec<Tables>| -> () {
+            for i in 0..write.values().len() { u[unit.to_u64() - 1].holding[from + i] = write.values()[i] }
+        })
+    }
+}

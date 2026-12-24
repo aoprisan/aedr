@@ -1,0 +1,279 @@
+/// Runs an `aedr.session.Session` over one TCP connection.
+namespace aedr.client
+
+/// Most bytes one read takes, and most reads before deadlines are checked again.
+priv const READ_SIZE: u64 = 4096
+priv const READS_PER_TURN: u64 = 16
+
+/// Where to connect and how long to wait. A delay under 1 ms counts as 1 ms.
+pub struct Config {
+    pub address: std.sys.SocketAddr,
+    /// Requests that may be unfinished at once. Some devices handle only one.
+    pub max_in_flight: aedr.session.InFlightLimit = 1,
+    /// From submitting a request to its reply, connecting included.
+    pub request_timeout: std.time.Duration = std.time.seconds(1),
+    pub connect_timeout: std.time.Duration = std.time.seconds(1),
+    /// The least time between two connections. It doubles after each failed attempt to connect.
+    pub reconnect_delay_min: std.time.Duration = std.time.millis(100),
+    pub reconnect_delay_max: std.time.Duration = std.time.seconds(5),
+}
+
+priv linear struct Socket {
+    fd: std.os.Fd,
+    poller: std.sys.Poller,
+    /// When to give up connecting, or `.None` once connected.
+    dial_until: Option<u64>,
+}
+
+/// A client for one server. It connects when there is a request to send, and never repeats a request.
+/// `Client.close` must be called.
+pub linear struct Client {
+    priv config: Config,
+    priv session: aedr.session.Session,
+    priv socket: Option<Socket>,
+    /// No attempt to connect is made before this time.
+    priv dial_after: u64,
+    priv dial_delay: u64,
+    priv input: std.bytes.Bytes,
+    priv events: Vec<std.sys.PollEvent>,
+}
+
+priv fn nanos(d: std.time.Duration, least: i64) -> u64 { std.num.max(d.ns, least).to_u64() }
+priv fn after(now: u64, ns: u64) -> u64 { std.u64.saturating_add(now, ns) }
+
+/// A client that is not connected yet.
+pub fn Client.new(move config: Config) -> Client {
+    Client {
+        config,
+        session: aedr.session.Session.new(config.max_in_flight, nanos(config.request_timeout, 0)),
+        socket: .None,
+        dial_after: 0,
+        dial_delay: nanos(config.reconnect_delay_min, 1000000),
+        input: std.bytes.Bytes.new(),
+        events: [],
+    }
+}
+
+/// Accepts a request without waiting. `poll` sends it and gives its result.
+pub fn Client.submit(mut c: Client, unit: u8, move request: aedr.codec.Request) -> aedr.session.RequestId
+    needs { std.sys.Clock } fails { aedr.session.Busy }
+{
+    c.session.submit(std.sys.Clock.now(), unit, move request)?
+}
+
+/// The next finished request, waiting up to `wait` for one. Requests move forward only inside `poll`
+/// and `call`.
+pub fn Client.poll(mut c: Client, wait: std.time.Duration) -> Option<aedr.session.Completion>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let until = after(std.sys.Clock.now(), nanos(wait, 0))
+    loop {
+        if c.session.next_completion() is .Some(done) { return .Some(move done) }
+        work(mut c)
+        if c.session.next_completion() is .Some(done) { return .Some(move done) }
+        if std.sys.Clock.now() >= until { return .None }
+        wait_until(mut c, until)
+    }
+}
+
+/// Sends one request and waits for its result, which comes by its deadline. Other requests also move
+/// forward, and `poll` still gives theirs.
+pub fn Client.call(mut c: Client, unit: u8, move request: aedr.codec.Request) -> aedr.codec.Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { aedr.session.Error }
+{
+    let id = c.submit(unit, move request) catch { aedr.session.Busy {} => fail aedr.session.Error.NotSent(.Busy) }
+    loop {
+        work(mut c)
+        if c.session.take(id) is .Some(result) {
+            return match move result {
+                .Ok(response) => move response,
+                .Err(e) => fail e,
+            }
+        }
+        wait_until(mut c, std.u64.MAX)
+    }
+}
+
+/// Closes the connection. Returns every completion not yet taken; unfinished requests end as `Closed`.
+pub fn Client.close(move c: Client) -> Vec<aedr.session.Completion> needs { std.sys.Net, std.sys.Poll } {
+    let Client { session, socket, .. } = move c
+    if move socket is .Some(open) { close_socket(move open) }
+    aedr.session.Session.finish_all(move session)
+}
+
+priv fn close_socket(move socket: Socket) needs { std.sys.Net, std.sys.Poll } {
+    let Socket { fd, poller, .. } = move socket
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Puts back the connection. The slot is empty then, so closing its old value is only for the type.
+priv fn hold(mut c: Client, move socket: Socket) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut c.socket, .Some(move socket))
+    if move old is .Some(open) { close_socket(move open) }
+}
+
+/// Does everything that can be done without waiting.
+priv fn work(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.socket.is_none() {
+        let now = std.sys.Clock.now()
+        c.session.expire(now)
+        if c.session.link() is .Connect && now >= c.dial_after { dial(mut c, now) }
+    }
+    let held = std.mem.replace(mut c.socket, .None)
+    match move held {
+        .None => (),
+        .Some(socket) => if socket.dial_until.is_some() {
+            finish_dial(mut c, move socket)
+        } else {
+            serve(mut c, move socket)
+        },
+    }
+}
+
+/// Starts connecting.
+priv fn dial(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return dial_failed(mut c, now) }
+    let started = std.sys.Net.connect_start(c.config.address) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Poll.close(mut poller) ?? ()
+            return dial_failed(mut c, now)
+        }
+    }
+    let until: Option<u64> = .Some(after(now, nanos(c.config.connect_timeout, 0)))
+    let socket = match move started {
+        .Connected { fd } => Socket { fd: move fd, poller: move poller, dial_until: .None },
+        .InProgress { fd } => Socket { fd: move fd, poller: move poller, dial_until: until },
+    }
+    let watching = try {
+        std.sys.Poll.register_fd(mut socket.poller, socket.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !watching {
+        close_socket(move socket)
+        return dial_failed(mut c, now)
+    }
+    if socket.dial_until.is_none() { dialed(mut c, now) }
+    hold(mut c, move socket)
+}
+
+priv fn dialed(mut c: Client, now: u64) {
+    c.dial_delay = nanos(c.config.reconnect_delay_min, 1000000)
+    c.dial_after = after(now, c.dial_delay)
+    c.session.opened()
+}
+
+priv fn dial_failed(mut c: Client, now: u64) {
+    c.session.refused()
+    c.dial_after = after(now, c.dial_delay)
+    c.dial_delay = std.num.max(c.dial_delay, std.num.min(std.u64.saturating_mul(c.dial_delay, 2), nanos(c.config.reconnect_delay_max, 1000000)))
+}
+
+/// Checks a connection attempt, and serves the connection if it is ready.
+priv fn finish_dial(mut c: Client, move socket: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    c.session.expire(now)
+    let ready = std.sys.Poll.wait(mut socket.poller, mut c.events, .Some(0)) ?? 0
+    if ready == 0 {
+        if now >= (socket.dial_until ?? now) {
+            close_socket(move socket)
+            return dial_failed(mut c, now)
+        }
+        hold(mut c, move socket)
+        return
+    }
+    let connected = try {
+        std.sys.Net.connect_finish(socket.fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !connected {
+        close_socket(move socket)
+        return dial_failed(mut c, now)
+    }
+    socket.dial_until = .None
+    dialed(mut c, now)
+    serve(mut c, move socket)
+}
+
+/// Reads, then checks deadlines, then writes. Reading first counts a reply that is already here, and
+/// notices a closed connection before a request is offered to it.
+priv fn serve(mut c: Client, move socket: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let alive = receive(mut c, socket.fd)
+    c.session.expire(std.sys.Clock.now())
+    if alive && transmit(mut c, socket.fd) && !(c.session.link() is .Close) {
+        hold(mut c, move socket)
+        return
+    }
+    close_socket(move socket)
+    c.session.lost(.Disconnected)
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool {
+    e.kind is .WouldBlock || e.kind == .Other { code: std.os.EAGAIN }
+}
+
+/// Hands arrived bytes to the session. False once the connection is gone.
+priv fn receive(mut c: Client, fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    for _ in 0..READS_PER_TURN {
+        c.input.clear()
+        let count = std.sys.Net.recv_upto(fd, mut c.input, READ_SIZE) catch {
+            e => {
+                if e.is_interrupted() { continue }
+                return would_block(e)
+            }
+        }
+        if count == 0 { return false }
+        c.session.received(c.input.view_of())
+    }
+    true
+}
+
+/// Sends what the session has until the socket is full. False once the connection is gone.
+priv fn transmit(mut c: Client, fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    while c.session.start_output() {
+        let count = std.sys.Net.send_vectored2(fd, c.session.output(), []) catch {
+            e => {
+                if e.is_interrupted() { continue }
+                return would_block(e)
+            }
+        }
+        if count == 0 { return true }
+        c.session.sent(count)
+    }
+    true
+}
+
+/// Waits until `work` has something to do, or until `until`.
+priv fn wait_until(mut c: Client, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wake = std.num.min(until, c.session.next_deadline() ?? until)
+    let held = std.mem.replace(mut c.socket, .None)
+    match move held {
+        .None => {
+            if c.session.link() is .Connect { wake = std.num.min(wake, c.dial_after) }
+            let ns = std.u64.saturating_sub(wake, std.sys.Clock.now())
+            std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(ns, std.i64.MAX.to_u64()).to_i64() })
+        },
+        .Some(socket) => {
+            let interest = std.sys.Interest.of(.Writable)
+            if socket.dial_until is .Some(at) {
+                wake = std.num.min(wake, at)
+            } else {
+                interest = std.sys.Interest.of(.Readable)
+                if !c.session.output().is_empty() { interest = interest.with(.Writable) }
+            }
+            let ns = std.u64.saturating_sub(wake, std.sys.Clock.now())
+            let waited = try {
+                std.sys.Poll.modify_fd(mut socket.poller, socket.fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+                let _ = std.sys.Poll.wait(mut socket.poller, mut c.events, .Some(ns))?
+                true
+            } catch { e => e.is_interrupted() }
+            if waited {
+                hold(mut c, move socket)
+            } else {
+                // Without readiness there is no way to wait, so this connection is of no use.
+                close_socket(move socket)
+                c.session.lost(.Disconnected)
+            }
+        },
+    }
+}

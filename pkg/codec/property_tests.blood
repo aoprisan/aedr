@@ -1,0 +1,182 @@
+/// Round trips over random valid messages, and random bytes that must never trap.
+namespace aedr.codec
+
+/// A list length: short half the time, otherwise anywhere up to `max`.
+priv fn draw_len(mut t: std.Tape, max: u64) -> u64 { if t.bool() { t.uint_span(1, 8) } else { t.uint_span(1, max) } }
+
+/// An address where `count` items fit, at the very end one time in four.
+priv fn draw_address(mut t: std.Tape, count: u64) -> u16 {
+    if t.pick(4) == 3 { (65536 - count).to_u16() } else { t.uint_span(0, 65536 - count).to_u16() }
+}
+
+priv fn draw_coils(mut t: std.Tape, count: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0..count { out.push(t.bool()) }
+    out
+}
+
+priv fn draw_words(mut t: std.Tape, count: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for _ in 0..count { out.push(t.pick(65536).to_u16()) }
+    out
+}
+
+priv fn draw_bytes(mut t: std.Tape, max: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..t.uint_span(0, max) { out.push(t.pick(256).to_u8()) }
+    out
+}
+
+priv fn draw_request(mut t: std.Tape) -> Request fails { LimitError } {
+    let kind = t.pick(8)
+    if kind < 2 {
+        let n = draw_len(mut t, 2000)
+        let range = ReadCoilRange.new(draw_address(mut t, n), ReadCoilCount(n.to_u16()))?
+        return if kind == 0 { Request.ReadCoils(range) } else { Request.ReadDiscreteInputs(range) }
+    }
+    if kind < 4 {
+        let n = draw_len(mut t, 125)
+        let range = ReadRegisterRange.new(draw_address(mut t, n), ReadRegisterCount(n.to_u16()))?
+        return if kind == 2 { Request.ReadHoldingRegisters(range) } else { Request.ReadInputRegisters(range) }
+    }
+    if kind == 4 { return Request.WriteSingleCoil { address: draw_address(mut t, 1), on: t.bool() } }
+    if kind == 5 { return Request.WriteSingleRegister { address: draw_address(mut t, 1), value: t.pick(65536).to_u16() } }
+    if kind == 6 {
+        let n = draw_len(mut t, 1968)
+        let address = draw_address(mut t, n)
+        return Request.WriteMultipleCoils(CoilWrite.new(address, draw_coils(mut t, n))?)
+    }
+    let n = draw_len(mut t, 123)
+    let address = draw_address(mut t, n)
+    Request.WriteMultipleRegisters(RegisterWrite.new(address, draw_words(mut t, n))?)
+}
+
+/// A response that answers `request`: an exception one time in five.
+priv fn draw_response(mut t: std.Tape, request: Request) -> Response fails { LimitError } {
+    if t.pick(5) == 4 {
+        return Response.Exception { function: request.function(), code: ExceptionCode.from_u8(t.pick(256).to_u8()) }
+    }
+    match request {
+        .ReadCoils(q) => Response.ReadCoils(CoilValues.new(draw_coils(mut t, q.count().to_u64()))?),
+        .ReadDiscreteInputs(q) => Response.ReadDiscreteInputs(CoilValues.new(draw_coils(mut t, q.count().to_u64()))?),
+        .ReadHoldingRegisters(q) => Response.ReadHoldingRegisters(RegisterValues.new(draw_words(mut t, q.count().to_u64()))?),
+        .ReadInputRegisters(q) => Response.ReadInputRegisters(RegisterValues.new(draw_words(mut t, q.count().to_u64()))?),
+        .WriteSingleCoil { address, on } => Response.WriteSingleCoil { address, on },
+        .WriteSingleRegister { address, value } => Response.WriteSingleRegister { address, value },
+        .WriteMultipleCoils(w) => Response.WriteMultipleCoils(w.range()),
+        .WriteMultipleRegisters(w) => Response.WriteMultipleRegisters(w.range()),
+    }
+}
+
+priv fn request_survives(mut t: std.Tape) -> bool fails { LimitError, FrameError, RequestError } {
+    let request = draw_request(mut t)?
+    let frame = Frame { transaction: t.pick(65536).to_u16(), unit: t.pick(256).to_u8(), pdu: request.encode() }
+    let back = Frame.decode(frame.encode())?
+    back == frame && Request.decode(back.pdu)? == request
+}
+
+priv fn response_survives(mut t: std.Tape) -> bool fails { LimitError, ResponseError } {
+    let request = draw_request(mut t)?
+    let response = draw_response(mut t, request)?
+    Response.decode(response.encode(), request)? == response
+}
+
+/// Random bytes with a known function code and, half the time each, a plausible length, count and
+/// byte count, so that every check behind the first one is reached.
+priv fn draw_likely_pdu(mut t: std.Tape) -> Vec<u8> {
+    let functions: Vec<u8> = [1, 2, 3, 4, 5, 6, 15, 16]
+    let out: Vec<u8> = [functions[t.pick(8)]]
+    let size = if t.bool() { 5 } else { t.uint_span(1, 253) }
+    for _ in 1..size { out.push(t.pick(256).to_u8()) }
+    if size >= 5 && t.bool() { out[3] = 0 }
+    if size >= 6 && t.bool() {
+        let data = size - 6
+        out[4] = (if out[0] == 16 { data / 2 } else { std.num.min(data * 8, 255) }).to_u8()
+        out[5] = data.to_u8()
+    }
+    out
+}
+
+/// Decodes `pdu` as a request. Whatever is accepted must encode to an equal request.
+priv fn request_is_stable(pdu: Pdu) -> bool {
+    let result = try Request.decode(pdu)
+    match result {
+        .Ok(request) => (try Request.decode(request.encode())) == .Ok(request),
+        .Err(e) => e.exception().is_none() == (e is .InvalidFunction { .. }),
+    }
+}
+
+test "requests and frames round trip" {
+    verify.property(name: "request_round_trip", seed: 1, trials: 400) { mut t => request_survives(mut t) ?? false }
+}
+
+test "responses round trip" {
+    verify.property(name: "response_round_trip", seed: 2, trials: 400) { mut t => response_survives(mut t) ?? false }
+}
+
+test "random frames never trap" {
+    verify.property(name: "random_frames", seed: 3, trials: 2000) { mut t =>
+        let bytes = draw_bytes(mut t, 300)
+        // Most trials get a good header, so that they reach the length checks.
+        if bytes.len() >= 7 && t.pick(4) != 0 {
+            bytes[2] = 0
+            bytes[3] = 0
+            bytes[4] = 0
+            if t.bool() { bytes[5] = std.num.min(bytes.len() - 6, 255).to_u8() }
+        }
+        let result = try Frame.decode(bytes)
+        match result {
+            .Ok(frame) => frame.encode() == bytes,
+            .Err(_) => true,
+        }
+    }
+}
+
+test "random PDUs never trap" {
+    verify.property(name: "random_pdus", seed: 4, trials: 4000) { mut t =>
+        let bytes = if t.pick(4) == 0 { draw_bytes(mut t, 253) } else { draw_likely_pdu(mut t) }
+        match Pdu.from_bytes(bytes) {
+            .Some(pdu) => request_is_stable(pdu),
+            .None => bytes.len() == 0,
+        }
+    }
+}
+
+test "damaged requests never trap" {
+    verify.property(name: "damaged_requests", seed: 5, trials: 2000) { mut t =>
+        let bytes = (draw_request(mut t) ?? Request.WriteSingleCoil { address: 0, on: false }).encode().bytes().to_vec()
+        let at = t.pick(bytes.len())
+        bytes[at] = t.pick(256).to_u8()
+        if t.bool() { bytes.truncate(t.uint_span(1, bytes.len())) }
+        match Pdu.from_bytes(bytes) {
+            .Some(pdu) => request_is_stable(pdu),
+            .None => false,
+        }
+    }
+}
+
+test "damaged responses never trap" {
+    verify.property(name: "damaged_responses", seed: 6, trials: 2000) { mut t =>
+        let request = draw_request(mut t) ?? Request.WriteSingleCoil { address: 0, on: false }
+        let bytes = if t.pick(4) == 0 {
+            draw_bytes(mut t, 253)
+        } else {
+            (draw_response(mut t, request) ?? Response.Exception { function: 5, code: .Acknowledge }).encode().bytes().to_vec()
+        }
+        if bytes.len() > 0 && t.bool() {
+            let at = t.pick(bytes.len())
+            bytes[at] = t.pick(256).to_u8()
+        }
+        if bytes.len() > 0 && t.bool() { bytes.truncate(t.uint_span(1, bytes.len())) }
+        match Pdu.from_bytes(bytes) {
+            .Some(pdu) => {
+                let result = try Response.decode(pdu, request)
+                match result {
+                    .Ok(response) => (try Response.decode(response.encode(), request)) == .Ok(response),
+                    .Err(_) => true,
+                }
+            },
+            .None => bytes.len() == 0,
+        }
+    }
+}

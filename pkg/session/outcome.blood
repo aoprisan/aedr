@@ -1,0 +1,48 @@
+/// How a request ends.
+namespace aedr.session
+
+/// How many requests may be unfinished at once. The messaging guide gives 1 to 16.
+pub type InFlightLimit = u16 where self >= 1 && self <= 16
+
+/// Names one submitted request. Never reused by the same session.
+@derive(Copy, Eq, Show, Hash)
+pub struct RequestId { priv n: u64 }
+
+/// The in-flight limit is reached. Finished requests count until they are taken.
+@derive(Copy, Eq, Show)
+pub struct Busy {}
+
+/// Why a request got no usable answer.
+@derive(Copy, Eq, Show)
+pub enum Cause {
+    /// The in-flight limit was reached.
+    Busy,
+    TimedOut,
+    /// The deadline passed and the last attempt to connect had failed.
+    ConnectFailed,
+    Disconnected,
+    /// The client was closed.
+    Closed,
+    /// The stream could not be read any further.
+    BadFrame(aedr.codec.FrameError),
+    BadReply(aedr.codec.ResponseError),
+    WrongUnit { expected: u8, actual: u8 },
+}
+
+/// What is known about a request that got no usable answer.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The server never got it.
+    NotSent(Cause),
+    /// A read that may have reached the server. Asking again is safe.
+    NoReply(Cause),
+    /// A write that may or may not have happened. Read the values back before writing again.
+    WriteOutcomeUnknown(Cause),
+}
+
+/// The end of one request. An exception response is a `Response`: the server did answer.
+@derive(Eq, Show)
+pub struct Completion {
+    pub id: RequestId,
+    pub result: Result<aedr.codec.Response, Error>,
+}

@@ -1,0 +1,337 @@
+/// The client on a simulated network and clock. The test plays the server by hand.
+namespace aedr.client
+
+priv const PORT: u16 = 1502
+
+priv fn read(address: u16) -> aedr.codec.Request fails { aedr.codec.LimitError } {
+    aedr.codec.Request.ReadHoldingRegisters(aedr.codec.ReadRegisterRange.new(address, 1)?)
+}
+
+priv fn write(address: u16) -> aedr.codec.Request { .WriteSingleRegister { address, value: 7 } }
+priv fn written(address: u16) -> aedr.codec.Response { .WriteSingleRegister { address, value: 7 } }
+
+priv fn value(n: u16) -> aedr.codec.Response fails { aedr.codec.LimitError } {
+    aedr.codec.Response.ReadHoldingRegisters(aedr.codec.RegisterValues.new([n])?)
+}
+
+priv fn config(limit: aedr.session.InFlightLimit) -> Config {
+    Config { address: std.sys.SocketAddr.localhost(PORT), max_in_flight: limit }
+}
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {})?
+}
+
+/// Whether the client has a connection waiting to be accepted.
+priv fn dialled(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.accept_nonblocking(listener) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// The frames that have reached the server and were not read yet.
+priv fn arrived(fd: std.os.Fd) -> Vec<aedr.codec.Frame> needs { std.sys.Net } fails { std.sys.IoError, aedr.codec.FrameError } {
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Net.readable(fd)? > 0 { let _ = std.sys.Net.recv_upto(fd, mut bytes, 4096)? }
+    let decoder = aedr.codec.Decoder.new()
+    decoder.push(bytes.view_of())
+    let frames: Vec<aedr.codec.Frame> = []
+    while decoder.next()? is .Some(frame) { frames.push(frame) }
+    frames
+}
+
+priv fn send(fd: std.os.Fd, transaction: u16, response: aedr.codec.Response) needs { std.sys.Net } fails { std.sys.IoError } {
+    let _ = std.sys.Net.send_vectored2(fd, aedr.codec.Frame { transaction, unit: 1, pdu: response.encode() }.encode(), [])?
+}
+
+/// Gives the client a turn without letting it wait.
+priv fn turn(mut c: Client) -> Option<aedr.session.Completion> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.poll(std.time.millis(0))
+}
+
+priv fn failed(id: aedr.session.RequestId, error: aedr.session.Error) -> Option<aedr.session.Completion> {
+    .Some(aedr.session.Completion { id, result: .Err(error) })
+}
+
+test "poll connects, sends and gives the reply" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = Client.new(config(2))
+        defer { let _ = Client.close(move c) }
+        assert turn(mut c).is_none() && !dialled(listener)
+        let id = c.submit(1, read(5)?)?
+        assert turn(mut c).is_none()
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        assert turn(mut c).is_none()
+        let frames = arrived(server)?
+        assert frames.len() == 1 && frames[0].transaction == 0 && frames[0].unit == 1
+        assert aedr.codec.Request.decode(frames[0].pdu)? == read(5)?
+        send(server, 0, value(42)?)?
+        assert c.poll(std.time.millis(5)) == .Some(aedr.session.Completion { id, result: .Ok(value(42)?) })
+    }
+}
+
+test "poll waits no longer than asked" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = Client.new(config(1))
+        defer { let _ = Client.close(move c) }
+        let start = std.sim.Env.now_ns()
+        assert c.poll(std.time.millis(20)).is_none()
+        assert std.sim.Env.now_ns() - start == 20000000
+        let _ = c.submit(1, write(1))?
+        assert c.poll(std.time.millis(30)).is_none()
+        assert std.sim.Env.now_ns() - start == 50000000
+    }
+}
+
+test "a silent server gives an unknown write outcome at the deadline, and is dialled again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = Client.new(config(1))
+        defer { let _ = Client.close(move c) }
+        let start = std.sim.Env.now_ns()
+        let reply = try c.call(1, write(3))
+        assert reply == .Err(aedr.session.Error.WriteOutcomeUnknown(.TimedOut))
+        assert std.sim.Env.now_ns() - start == 1000000000
+        let first = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move first)
+        assert arrived(first)?.len() == 1
+        // The late reply goes to a closed connection, and the write is not sent again.
+        send(first, 0, written(3)) ?? ()
+        let id = c.submit(1, read(4)?)?
+        assert turn(mut c).is_none()
+        let second = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move second)
+        assert turn(mut c).is_none()
+        let frames = arrived(second)?
+        assert frames.len() == 1 && aedr.codec.Request.decode(frames[0].pdu)? == read(4)?
+        send(second, 0, value(1)?)?
+        assert c.poll(std.time.millis(5)) == .Some(aedr.session.Completion { id, result: .Ok(value(1)?) })
+    }
+}
+
+test "a closed connection ends what was sent; the rest goes on the next one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = Client.new(config(2))
+        defer { let _ = Client.close(move c) }
+        let a = c.submit(1, write(1))?
+        assert turn(mut c).is_none()
+        assert turn(mut c).is_none()
+        let first = std.sys.Net.accept(listener)?
+        std.sys.Net.close(move first)?
+        let b = c.submit(1, write(2))?
+        assert turn(mut c) == failed(a, .WriteOutcomeUnknown(.Disconnected))
+        // Not sooner than the reconnect delay after the last connection.
+        assert c.poll(std.time.millis(98)).is_none() && !dialled(listener)
+        assert c.poll(std.time.millis(4)).is_none()
+        let second = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move second)
+        assert turn(mut c).is_none()
+        let frames = arrived(second)?
+        assert frames.len() == 1 && aedr.codec.Request.decode(frames[0].pdu)? == write(2)
+        send(second, 0, written(2))?
+        assert c.poll(std.time.millis(5)) == .Some(aedr.session.Completion { id: b, result: .Ok(written(2)) })
+    }
+}
+
+test "a connection the server closed while idle costs no request" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = Client.new(config(1))
+        defer { let _ = Client.close(move c) }
+        let a = c.submit(1, write(1))?
+        assert turn(mut c).is_none()
+        assert turn(mut c).is_none()
+        let first = std.sys.Net.accept(listener)?
+        send(first, 0, written(1)) ?? ()
+        assert c.poll(std.time.millis(5)) == .Some(aedr.session.Completion { id: a, result: .Ok(written(1)) })
+        std.sys.Net.close(move first)?
+        std.sim.Env.advance(std.time.seconds(1))
+        let b = c.submit(1, write(2))?
+        assert c.poll(std.time.millis(1)).is_none()
+        let second = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move second)
+        assert turn(mut c).is_none()
+        assert arrived(second)?.len() == 1
+        send(second, 0, written(2))?
+        assert c.poll(std.time.millis(5)) == .Some(aedr.session.Completion { id: b, result: .Ok(written(2)) })
+    }
+}
+
+test "with no server a request ends as not sent, after spaced attempts" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let c = Client.new(config(1))
+        defer { let _ = Client.close(move c) }
+        let start = std.sim.Env.now_ns()
+        assert (try c.call(1, write(1))) == .Err(aedr.session.Error.NotSent(.ConnectFailed))
+        assert std.sim.Env.now_ns() - start == 1000000000
+        // Attempts at 0, 100, 300 and 700 ms; the next is at 1500 ms.
+        assert c.dial_after - start == 1500000000
+        // The delay stops growing at its maximum.
+        for _ in 0..12 { let _ = try c.call(1, write(1)) }
+        assert c.dial_delay == 5000000000
+        // A server that appears is found, and the delay starts over.
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = c.submit(1, write(1))?
+        std.sim.Env.advance(std.time.millis(1))
+        c.dial_after = 0
+        assert turn(mut c).is_none()
+        assert turn(mut c).is_none()
+        assert c.dial_delay == 100000000
+    }
+}
+
+test "a dial that hangs is given up at the connect timeout" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 400000000 })
+        let c = Client.new(Config {
+            address: std.sys.SocketAddr.localhost(PORT),
+            connect_timeout: std.time.millis(200),
+        })
+        defer { let _ = Client.close(move c) }
+        let id = c.submit(1, write(1))?
+        assert c.poll(std.time.millis(150)).is_none()
+        assert !c.socket.is_none()
+        assert c.poll(std.time.millis(60)).is_none()
+        assert c.socket.is_none()
+        assert c.poll(std.time.seconds(2)) == failed(id, .NotSent(.ConnectFailed))
+    }
+}
+
+test "a bad header closes the connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = Client.new(config(1))
+        defer { let _ = Client.close(move c) }
+        let id = c.submit(1, read(1)?)?
+        assert turn(mut c).is_none()
+        assert turn(mut c).is_none()
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let _ = std.sys.Net.send_vectored2(server, [0, 0, 0, 5, 0, 0], [])?
+        assert c.poll(std.time.millis(5)) == failed(id, .NoReply(.BadFrame(.InvalidProtocol { protocol: 5 })))
+        assert c.socket.is_none()
+    }
+}
+
+test "call leaves other results for poll, and refuses when the limit is reached" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = Client.new(config(2))
+        defer { let _ = Client.close(move c) }
+        let a = c.submit(1, read(1)?)?
+        assert turn(mut c).is_none()
+        assert turn(mut c).is_none()
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        // Delayed, so the second reply arrives after its request was sent.
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1000000 })
+        send(server, 0, value(10)?)?
+        send(server, 1, value(20)?)?
+        assert c.call(1, read(2)?)? == value(20)?
+        let _ = c.submit(1, read(3)?)?
+        assert (try c.call(1, write(1))) == .Err(aedr.session.Error.NotSent(.Busy))
+        assert turn(mut c) == .Some(aedr.session.Completion { id: a, result: .Ok(value(10)?) })
+    }
+}
+
+test "short reads and writes make no difference" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        std.sim.Env.seed(3)
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = Client.new(config(1))
+        defer { let _ = Client.close(move c) }
+        let _ = c.submit(1, write(0))?
+        assert turn(mut c).is_none()
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server, true)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 3 })
+        let decoder = aedr.codec.Decoder.new()
+        let out: Vec<u8> = []
+        let done: u16 = 0
+        for _ in 0..5000 {
+            if done == 50 { break }
+            if c.poll(std.time.millis(1)) is .Some(completion) {
+                assert completion.result == .Ok(written(done))
+                done += 1
+                let _ = c.submit(1, write(done))?
+            }
+            let bytes = std.bytes.Bytes.new()
+            if (try std.sys.Net.recv_upto(server, mut bytes, 4096)).is_ok() { decoder.push(bytes.view_of()) }
+            while decoder.next()? is .Some(frame) {
+                assert aedr.codec.Request.decode(frame.pdu)? == write(done)
+                // A write's reply repeats the request.
+                for b in frame.encode() { out.push(b) }
+            }
+            if !out.is_empty() {
+                let sent = try std.sys.Net.send_vectored2(server, out, [])
+                if sent is .Ok(count) { out = out.view_of()[count..].to_vec() }
+            }
+        }
+        assert done == 50
+    }
+}
+
+test "close frees every socket and gives back what was not finished" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        // Closed while idle, then with a dial under way, then connected.
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1000000 })
+        for stage in 0..3 {
+            {
+                let listener = listen()?
+                defer std.sys.Net.close_quiet(move listener)
+                let c = Client.new(config(2))
+                let sent = try c.submit(1, write(1))
+                if stage > 0 { let _ = turn(mut c) }
+                if stage > 1 { let _ = c.poll(std.time.millis(5)) }
+                let waiting = try c.submit(1, write(2))
+                let ends = Client.close(move c)
+                let first: aedr.session.Error = if stage == 2 { .WriteOutcomeUnknown(.Closed) } else { .NotSent(.Closed) }
+                assert ends.len() == 2 && sent == .Ok(ends[0].id) && waiting == .Ok(ends[1].id)
+                assert ends[0].result == .Err(first)
+                assert ends[1].result == .Err(aedr.session.Error.NotSent(.Closed))
+            }
+            assert std.sim.NetCtrl.open_socket_count() == 0
+        }
+    }
+}
+
+test "a full socket is written to again as soon as it has room" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll } {
+        std.sim.Env.seed(5)
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = Client.new(config(16))
+        defer { let _ = Client.close(move c) }
+        let _ = c.submit(1, write(0))?
+        assert turn(mut c).is_none()
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        assert turn(mut c).is_none()
+        for n in 1..16u16 { let _ = c.submit(1, write(n))? }
+        // Every other write is refused, so one wait must retry many times.
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 2 })
+        assert c.poll(std.time.millis(10)).is_none()
+        std.sim.Env.set_net_faults(std.sim.NetFaults {})
+        assert arrived(server)?.len() == 16
+    }
+}

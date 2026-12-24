@@ -1,0 +1,12 @@
+/// `aedr.interop`: runs the client and the server for `interop/check.py`.
+Package {
+    name: "aedr.interop"
+    src: "."
+    deps: [
+        Dep { name: "aedr.client", caps: [.Net, .Clock] }
+        Dep { name: "aedr.codec" }
+        Dep { name: "aedr.registers" }
+        Dep { name: "aedr.server", caps: [.Net, .Clock] }
+        Dep { name: "aedr.session" }
+    ]
+}

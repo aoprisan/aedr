@@ -1,0 +1,65 @@
+/// The MBAP header and the PDU it carries.
+namespace aedr.codec
+
+/// A function code and its data: 1 to 253 bytes, not yet checked further.
+@derive(Eq, Show)
+pub struct Pdu { priv bytes: Vec<u8> }
+
+/// One Modbus TCP message.
+@derive(Eq, Show)
+pub struct Frame {
+    pub transaction: u16,
+    pub unit: u8,
+    pub pdu: Pdu,
+}
+
+/// Why bytes are not exactly one frame. Lengths count the whole frame.
+@derive(Copy, Eq, Show)
+pub enum FrameError {
+    /// `expected` is 7 until the header is complete.
+    Truncated { expected: u64, actual: u64 },
+    TrailingBytes { expected: u64, actual: u64 },
+    InvalidProtocol { protocol: u16 },
+    /// The header's length field is outside 2..=254.
+    InvalidLength { length: u16 },
+}
+
+/// The PDU made of `bytes`, or `.None` unless there are 1 to 253.
+pub fn Pdu.from_bytes(bytes: [u8]) -> Option<Pdu> {
+    if bytes.len() < 1 || bytes.len() > 253 { return .None }
+    .Some(Pdu { bytes: bytes.to_vec() })
+}
+pub fn Pdu.bytes(p: Pdu) -> [u8] { p.bytes.view_of() }
+
+pub fn Frame.encode(f: Frame) -> Vec<u8> {
+    let body = f.pdu.bytes()
+    let out = std.bytes.Bytes.with_capacity(7 + body.len())
+    out.push_u16_be(f.transaction)
+    out.push_u16_be(0)
+    out.push_u16_be((body.len() + 1).to_u16())
+    out.push_byte(f.unit)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The size of the frame that starts `bytes`, or `.None` until its length field is here. Fails as
+/// soon as the bytes present show a bad header.
+priv fn frame_size(bytes: [u8]) -> Option<u64> fails { FrameError } {
+    if bytes.len() < 4 { return .None }
+    let protocol = word_at(bytes, 2)
+    if protocol != 0 { fail FrameError.InvalidProtocol { protocol } }
+    if bytes.len() < 6 { return .None }
+    let length = word_at(bytes, 4)
+    if length < 2 || length > 254 { fail FrameError.InvalidLength { length } }
+    .Some(6 + length.to_u64())
+}
+
+/// Reads `bytes` as exactly one frame.
+pub fn Frame.decode(bytes: [u8]) -> Frame fails { FrameError } {
+    let actual = bytes.len()
+    if actual < 7 { fail FrameError.Truncated { expected: 7, actual } }
+    let .Some(expected) = frame_size(bytes)? else { fail FrameError.Truncated { expected: 7, actual } }
+    if actual < expected { fail FrameError.Truncated { expected, actual } }
+    if actual > expected { fail FrameError.TrailingBytes { expected, actual } }
+    Frame { transaction: word_at(bytes, 0), unit: bytes[6], pdu: Pdu { bytes: bytes[7..].to_vec() } }
+}

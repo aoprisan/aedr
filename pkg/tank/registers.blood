@@ -1,0 +1,103 @@
+/// The tank as Modbus registers. Levels are in 0.1% and flows in 0.1 L/s.
+///
+/// | Address | Input register | Holding register | Coil              | Discrete input             |
+/// |---------|----------------|------------------|-------------------|----------------------------|
+/// | 0       | Level          | Inflow setpoint  | Outlet valve open | At or below lowest level   |
+/// | 1       | Actual inflow  | Inflow limit     |                   | At or above highest level  |
+/// | 2       | Actual outflow | Lowest level     |                   |                            |
+/// | 3       |                | Highest level    |                   |                            |
+///
+/// Holding registers accept any value. The limits act on what the pump and valve really do.
+namespace aedr.tank
+
+/// The part of a table that `address` and `count` name.
+priv fn part<T: Copy>(table: Vec<T>, address: u16, count: u16) -> Vec<T> fails { aedr.codec.ExceptionCode } {
+    let from = address.to_u64()
+    let to = from + count.to_u64()
+    if to > table.len() { fail aedr.codec.ExceptionCode.IllegalDataAddress }
+    table.view_of()[from..to].to_vec()
+}
+
+priv fn registers(table: Vec<u16>, range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+    aedr.codec.RegisterValues.new(part(table, range.address(), range.count())?) catch { aedr.codec.LimitError.InvalidCount { .. } | aedr.codec.LimitError.AddressOverflow { .. } => fail aedr.codec.ExceptionCode.ServerDeviceFailure, e => fail e }
+}
+
+priv fn coils(table: Vec<bool>, range: aedr.codec.ReadCoilRange) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+    aedr.codec.CoilValues.new(part(table, range.address(), range.count())?) catch { aedr.codec.LimitError.InvalidCount { .. } | aedr.codec.LimitError.AddressOverflow { .. } => fail aedr.codec.ExceptionCode.ServerDeviceFailure, e => fail e }
+}
+
+priv fn holding(t: Tank) -> Vec<u16> { [t.setpoint, t.inflow_limit, t.lowest, t.highest] }
+
+priv fn inputs(t: Tank) -> Vec<u16> {
+    let s = t.state()
+    [s.level, s.inflow, s.outflow]
+}
+
+priv fn switches(t: Tank) -> Vec<bool> {
+    [t.volume <= per_mille(t.config, t.lowest), t.volume >= per_mille(t.config, t.highest)]
+}
+
+priv fn write_holding(mut t: Tank, write: aedr.codec.RegisterWrite) fails { aedr.codec.ExceptionCode } {
+    let table = holding(t)
+    let from = write.range().address().to_u64()
+    let values = write.values()
+    if from + values.len() > table.len() { fail aedr.codec.ExceptionCode.IllegalDataAddress }
+    for i in 0..values.len() { table[from + i] = values[i] }
+    t.setpoint = table[0]
+    t.inflow_limit = table[1]
+    t.lowest = table[2]
+    t.highest = table[3]
+}
+
+priv fn write_valve(mut t: Tank, write: aedr.codec.CoilWrite) fails { aedr.codec.ExceptionCode } {
+    if write.range().address() != 0 || write.values().len() != 1 { fail aedr.codec.ExceptionCode.IllegalDataAddress }
+    t.valve_open = write.values()[0]
+}
+
+priv fn start(move config: Config) -> std.sync.Mutex<Tank> needs { std.sys.Clock } {
+    std.sync.Mutex.new<Tank>(Tank.new(move config, std.sys.Clock.now()))
+}
+
+/// A tank that runs on the clock and answers every unit id.
+pub layer Simulated(move config: Config): aedr.registers.RegisterMap needs { std.sys.Clock } {
+    let tank: std.sync.Mutex<Tank> = start(move config)
+
+    fn read_coils(_unit: u8, range: aedr.codec.ReadCoilRange) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+        coils([tank.with(|mut t: Tank| -> bool { t.valve_open })], range)?
+    }
+    fn read_discrete_inputs(_unit: u8, range: aedr.codec.ReadCoilRange) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+        let now = std.sys.Clock.now()
+        let table = tank.with(|mut t: Tank| -> Vec<bool> {
+            t.advance(now)
+            switches(t)
+        })
+        coils(table, range)?
+    }
+    fn read_holding_registers(_unit: u8, range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+        registers(tank.with(|mut t: Tank| -> Vec<u16> { holding(t) }), range)?
+    }
+    fn read_input_registers(_unit: u8, range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+        let now = std.sys.Clock.now()
+        let table = tank.with(|mut t: Tank| -> Vec<u16> {
+            t.advance(now)
+            inputs(t)
+        })
+        registers(table, range)?
+    }
+    fn write_coils(_unit: u8, write: aedr.codec.CoilWrite) fails { aedr.codec.ExceptionCode } {
+        let now = std.sys.Clock.now()
+        let done = tank.with(|mut t: Tank| -> Result<(), aedr.codec.ExceptionCode> {
+            t.advance(now)
+            try write_valve(mut t, write)
+        })
+        if done is .Err(code) { fail code }
+    }
+    fn write_registers(_unit: u8, write: aedr.codec.RegisterWrite) fails { aedr.codec.ExceptionCode } {
+        let now = std.sys.Clock.now()
+        let done = tank.with(|mut t: Tank| -> Result<(), aedr.codec.ExceptionCode> {
+            t.advance(now)
+            try write_holding(mut t, write)
+        })
+        if done is .Err(code) { fail code }
+    }
+}

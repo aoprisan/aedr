@@ -1,0 +1,279 @@
+/// The client's state machine: transaction ids, deadlines, matching replies and deciding outcomes.
+namespace aedr.session
+
+/// How far a request has got. Once any of its bytes were offered to a socket, it may have arrived.
+@derive(Copy, Eq, Show)
+priv enum Progress {
+    Waiting,
+    /// Offered, and not yet taken whole.
+    Sending { transaction: u16 },
+    Sent { transaction: u16 },
+}
+
+priv struct Pending {
+    id: RequestId,
+    unit: u8,
+    request: aedr.codec.Request,
+    deadline: u64,
+    progress: Progress,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Down,
+    Open,
+    /// Sent requests may still finish, but nothing new is started.
+    Retiring,
+    /// Of no more use: only `lost` leaves this.
+    Broken,
+}
+
+/// What the session wants done with its connection.
+@derive(Copy, Eq, Show)
+pub enum Link {
+    /// There is no connection and none is needed.
+    Idle,
+    Connect,
+    Keep,
+    /// Close the connection, then call `lost`.
+    Close,
+}
+
+/// Requests and the connection they use. Times are nanoseconds on any one monotonic clock.
+///
+/// Each submitted request ends in exactly one `Completion`. A transaction id is used once per
+/// connection, so a late or repeated reply matches nothing.
+pub struct Session {
+    priv limit: InFlightLimit,
+    priv timeout: u64,
+    priv next_id: u64,
+    /// In the order they were submitted.
+    priv pending: Vec<Pending>,
+    priv done: Vec<Completion>,
+    priv phase: Phase,
+    /// The next unused transaction id of this connection; 65536 when all are used.
+    priv next_transaction: u64,
+    priv decoder: aedr.codec.Decoder,
+    /// The frame being sent, and how much of it was taken.
+    priv frame: Vec<u8>,
+    priv taken: u64,
+    priv connect_failed: bool,
+}
+
+/// A session with no connection. A request's deadline is `timeout` after it is submitted.
+pub fn Session.new(limit: InFlightLimit, timeout: u64) -> Session {
+    Session {
+        limit,
+        timeout,
+        next_id: 0,
+        pending: [],
+        done: [],
+        phase: .Down,
+        next_transaction: 0,
+        decoder: aedr.codec.Decoder.new(),
+        frame: [],
+        taken: 0,
+        connect_failed: false,
+    }
+}
+
+/// Accepts a request to be sent when the connection allows.
+pub fn Session.submit(mut s: Session, now: u64, unit: u8, move request: aedr.codec.Request) -> RequestId fails { Busy } {
+    if s.pending.len() + s.done.len() >= s.limit.to_u64() { fail Busy {} }
+    let id = RequestId { n: s.next_id }
+    s.next_id += 1
+    let deadline = std.u64.saturating_add(now, s.timeout)
+    s.pending.push(Pending { id, unit, request: move request, deadline, progress: .Waiting })
+    id
+}
+
+priv fn is_write(r: aedr.codec.Request) -> bool {
+    match r {
+        .ReadCoils(_) | .ReadDiscreteInputs(_) | .ReadHoldingRegisters(_) | .ReadInputRegisters(_) => false,
+        .WriteSingleCoil { .. } | .WriteSingleRegister { .. } | .WriteMultipleCoils(_) | .WriteMultipleRegisters(_) => true,
+    }
+}
+
+/// What `cause` means for a request: the only place that decides whether it may have happened.
+priv fn error_for(p: Pending, cause: Cause) -> Error {
+    if p.progress is .Waiting { return Error.NotSent(cause) }
+    if is_write(p.request) { Error.WriteOutcomeUnknown(cause) } else { Error.NoReply(cause) }
+}
+
+/// Ends the request at `at`. The only way out of `pending`.
+priv fn finish(mut s: Session, at: u64, move result: Result<aedr.codec.Response, Error>) {
+    s.done.push(Completion { id: s.pending[at].id, result: move result })
+    let _ = s.pending.try_remove(at)
+}
+
+/// Ends every request that was offered to the connection.
+priv fn finish_offered(mut s: Session, cause: Cause) {
+    let at: u64 = 0
+    while at < s.pending.len() {
+        if s.pending[at].progress is .Waiting {
+            at += 1
+        } else {
+            let error = error_for(s.pending[at], cause)
+            finish(mut s, at, .Err(error))
+        }
+    }
+    s.frame.clear()
+    s.taken = 0
+}
+
+priv fn has_offered(s: Session) -> bool {
+    for p in s.pending { if !(p.progress is .Waiting) { return true } }
+    false
+}
+
+pub fn Session.link(s: Session) -> Link {
+    match s.phase {
+        .Down => if s.pending.is_empty() { .Idle } else { .Connect },
+        .Open => .Keep,
+        .Retiring => if has_offered(s) { .Keep } else { .Close },
+        .Broken => .Close,
+    }
+}
+
+/// A new connection is ready.
+pub fn Session.opened(mut s: Session) {
+    s.lost(.Disconnected)
+    s.phase = .Open
+    s.next_transaction = 0
+    s.connect_failed = false
+}
+
+/// An attempt to connect failed. Waiting requests stay until their deadlines.
+pub fn Session.refused(mut s: Session) { s.connect_failed = true }
+
+/// The connection is gone. Requests offered to it end with `cause`; the others wait for the next one.
+pub fn Session.lost(mut s: Session, cause: Cause) {
+    finish_offered(mut s, cause)
+    s.decoder = aedr.codec.Decoder.new()
+    s.phase = .Down
+}
+
+/// Whether `output` has bytes to send, starting the next request if it can. Its bytes then count as
+/// offered, so call this only when about to send them.
+pub fn Session.start_output(mut s: Session) -> bool {
+    if s.taken < s.frame.len() { return true }
+    if s.phase != .Open { return false }
+    for at in 0..s.pending.len() {
+        if s.pending[at].progress is .Waiting {
+            if s.next_transaction > 65535 {
+                s.phase = .Retiring
+                return false
+            }
+            let transaction = s.next_transaction.to_u16()
+            s.next_transaction += 1
+            let pdu = s.pending[at].request.encode()
+            s.frame = aedr.codec.Frame { transaction, unit: s.pending[at].unit, pdu }.encode()
+            s.taken = 0
+            s.pending[at].progress = .Sending { transaction }
+            return true
+        }
+    }
+    false
+}
+
+/// The bytes to send next: the rest of one frame.
+pub fn Session.output(s: Session) -> [u8] { s.frame.view_of()[s.taken..] }
+
+/// The socket took the first `count` bytes of `output`.
+pub fn Session.sent(mut s: Session, count: u64) {
+    s.taken = std.num.min(s.taken + count, s.frame.len())
+    if s.taken < s.frame.len() { return }
+    for p in mut s.pending { if p.progress is .Sending { transaction } { p.progress = .Sent { transaction } } }
+}
+
+/// What `frame` says about `p`, whose transaction id it carries.
+priv fn read_reply(p: Pending, frame: aedr.codec.Frame) -> Result<aedr.codec.Response, Error> {
+    if frame.unit != p.unit {
+        return .Err(error_for(p, .WrongUnit { expected: p.unit, actual: frame.unit }))
+    }
+    let reply = try aedr.codec.Response.decode(frame.pdu, p.request)
+    match move reply {
+        .Ok(response) => .Ok(move response),
+        .Err(e) => .Err(error_for(p, .BadReply(e))),
+    }
+}
+
+/// Bytes arrived on the connection. Replies that match no sent request are dropped.
+pub fn Session.received(mut s: Session, bytes: [u8]) {
+    if s.phase is .Down | .Broken { return }
+    s.decoder.push(bytes)
+    loop {
+        let next = try s.decoder.next()
+        match move next {
+            .Ok(.Some(frame)) => {
+                let found = s.pending.find_index { p => p.progress == .Sent { transaction: frame.transaction } }
+                if found is .Some(at) {
+                    let result = read_reply(s.pending[at], frame)
+                    finish(mut s, at, move result)
+                }
+            },
+            .Ok(.None) => return,
+            .Err(e) => {
+                finish_offered(mut s, .BadFrame(e))
+                s.phase = .Broken
+                return
+            },
+        }
+    }
+}
+
+/// Ends requests whose deadline has come. If one was offered, the connection takes no new requests
+/// and is closed once the others end.
+pub fn Session.expire(mut s: Session, now: u64) {
+    let at: u64 = 0
+    let cut_short = false
+    while at < s.pending.len() {
+        if s.pending[at].deadline > now {
+            at += 1
+            continue
+        }
+        let progress = s.pending[at].progress
+        let cause: Cause = if progress is .Waiting && s.phase is .Down && s.connect_failed { .ConnectFailed } else { .TimedOut }
+        if progress is .Sending { .. } { cut_short = true }
+        if !(progress is .Waiting) && s.phase is .Open { s.phase = .Retiring }
+        let error = error_for(s.pending[at], cause)
+        finish(mut s, at, .Err(error))
+    }
+    // Sending the rest of an expired frame could still make its write happen, and without the rest
+    // nothing after it can be read.
+    if cut_short {
+        finish_offered(mut s, .Disconnected)
+        s.phase = .Broken
+    }
+}
+
+/// When `expire` next has something to do.
+pub fn Session.next_deadline(s: Session) -> Option<u64> {
+    let first: Option<u64> = .None
+    for p in s.pending {
+        first = .Some(std.num.min(p.deadline, first ?? p.deadline))
+    }
+    first
+}
+
+/// Takes the oldest completion.
+pub fn Session.next_completion(mut s: Session) -> Option<Completion> { s.done.try_remove(0) }
+
+/// Takes the result of `id`, if it has ended and was not taken before.
+pub fn Session.take(mut s: Session, id: RequestId) -> Option<Result<aedr.codec.Response, Error>> {
+    let at = s.done.find_index { c => c.id == id }
+    let .Some(i) = at else { return .None }
+    let .Some(completion) = s.done.try_remove(i) else { return .None }
+    let Completion { result, .. } = move completion
+    .Some(move result)
+}
+
+/// Ends every request and returns all completions not yet taken.
+pub fn Session.finish_all(move s: Session) -> Vec<Completion> {
+    while !s.pending.is_empty() {
+        let error = error_for(s.pending[0], .Closed)
+        finish(mut s, 0, .Err(error))
+    }
+    let Session { done, .. } = move s
+    done
+}

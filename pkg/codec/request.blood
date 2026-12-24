@@ -1,0 +1,161 @@
+/// Requests, and what a server answers when one is wrong.
+namespace aedr.codec
+
+@derive(Eq, Show)
+pub enum Request {
+    ReadCoils(ReadCoilRange),
+    ReadDiscreteInputs(ReadCoilRange),
+    ReadHoldingRegisters(ReadRegisterRange),
+    ReadInputRegisters(ReadRegisterRange),
+    WriteSingleCoil { address: u16, on: bool },
+    WriteSingleRegister { address: u16, value: u16 },
+    WriteMultipleCoils(CoilWrite),
+    WriteMultipleRegisters(RegisterWrite),
+}
+
+/// Why a PDU is not a request this codec accepts.
+@derive(Copy, Eq, Show)
+pub enum RequestError {
+    /// Function code 0 or 128 to 255.
+    InvalidFunction { code: u8 },
+    /// A valid function code this codec does not implement.
+    UnsupportedFunction(FunctionCode),
+    /// Lengths count the whole PDU. `actual` follows the byte count field when that is what disagrees.
+    WrongLength { function: FunctionCode, expected: u64, actual: u64 },
+    InvalidCount { function: FunctionCode, count: u16 },
+    /// A single coil value other than 0x0000 or 0xFF00.
+    InvalidCoilValue { value: u16 },
+    AddressOverflow { function: FunctionCode, address: u16, count: u16 },
+}
+
+pub fn Request.function(r: Request) -> FunctionCode {
+    match r {
+        .ReadCoils(_) => 1,
+        .ReadDiscreteInputs(_) => 2,
+        .ReadHoldingRegisters(_) => 3,
+        .ReadInputRegisters(_) => 4,
+        .WriteSingleCoil { .. } => 5,
+        .WriteSingleRegister { .. } => 6,
+        .WriteMultipleCoils(_) => 15,
+        .WriteMultipleRegisters(_) => 16,
+    }
+}
+
+/// A function code and the two words that follow it in every request.
+priv fn head(function: u8, first: u16, second: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(5)
+    out.push_byte(function)
+    out.push_u16_be(first)
+    out.push_u16_be(second)
+    out
+}
+
+priv fn coil_word(on: bool) -> u16 { if on { 0xFF00 } else { 0 } }
+
+pub fn Request.encode(r: Request) -> Pdu {
+    let function = r.function()
+    let out = match r {
+        .ReadCoils(q) | .ReadDiscreteInputs(q) => head(function, q.address, q.count),
+        .ReadHoldingRegisters(q) | .ReadInputRegisters(q) => head(function, q.address, q.count),
+        .WriteSingleCoil { address, on } => head(function, address, coil_word(on)),
+        .WriteSingleRegister { address, value } => head(function, address, value),
+        .WriteMultipleCoils(w) => {
+            let out = head(function, w.range.address, w.range.count)
+            out.push_byte(packed_len(w.values.len()).to_u8())
+            push_coils(mut out, w.values())
+            out
+        },
+        .WriteMultipleRegisters(w) => {
+            let out = head(function, w.range.address, w.range.count)
+            out.push_byte((w.values.len() * 2).to_u8())
+            push_registers(mut out, w.values())
+            out
+        },
+    }
+    Pdu { bytes: std.bytes.Bytes.into_vec(move out) }
+}
+
+priv fn expect_len(function: FunctionCode, expected: u64, actual: u64) fails { RequestError } {
+    if actual != expected { fail RequestError.WrongLength { function, expected, actual } }
+}
+
+/// Checks that a multiple write's byte count field and its length both match `data` bytes.
+priv fn expect_data(function: FunctionCode, bytes: [u8], data: u64) fails { RequestError } {
+    expect_len(function, 6 + data, 6 + bytes[5].to_u64())?
+    expect_len(function, 6 + data, bytes.len())?
+}
+
+/// The error for a range that was refused after its count was accepted.
+priv fn overflow(function: FunctionCode, bytes: [u8]) -> RequestError {
+    RequestError.AddressOverflow { function, address: word_at(bytes, 1), count: word_at(bytes, 3) }
+}
+
+priv fn read_coil_range(function: FunctionCode, bytes: [u8]) -> ReadCoilRange fails { RequestError } {
+    expect_len(function, 5, bytes.len())?
+    let count = word_at(bytes, 3)
+    let .Some(checked) = ReadCoilCount.check(count) else { fail RequestError.InvalidCount { function, count } }
+    ReadCoilRange.new(word_at(bytes, 1), checked) catch { LimitError.AddressOverflow { .. } | LimitError.InvalidCount { .. } => fail overflow(function, bytes) }
+}
+
+priv fn read_register_range(function: FunctionCode, bytes: [u8]) -> ReadRegisterRange fails { RequestError } {
+    expect_len(function, 5, bytes.len())?
+    let count = word_at(bytes, 3)
+    let .Some(checked) = ReadRegisterCount.check(count) else { fail RequestError.InvalidCount { function, count } }
+    ReadRegisterRange.new(word_at(bytes, 1), checked) catch { LimitError.AddressOverflow { .. } | LimitError.InvalidCount { .. } => fail overflow(function, bytes) }
+}
+
+priv fn coil_write(function: FunctionCode, bytes: [u8]) -> CoilWrite fails { RequestError } {
+    if bytes.len() < 6 { fail RequestError.WrongLength { function, expected: 6, actual: bytes.len() } }
+    let count = word_at(bytes, 3)
+    let .Some(checked) = WriteCoilCount.check(count) else { fail RequestError.InvalidCount { function, count } }
+    expect_data(function, bytes, packed_len(count.to_u64()))?
+    let range = WriteCoilRange.new(word_at(bytes, 1), checked) catch { LimitError.AddressOverflow { .. } | LimitError.InvalidCount { .. } => fail overflow(function, bytes) }
+    CoilWrite { range, values: coils_from(bytes[6..], count.to_u64()) }
+}
+
+priv fn register_write(function: FunctionCode, bytes: [u8]) -> RegisterWrite fails { RequestError } {
+    if bytes.len() < 6 { fail RequestError.WrongLength { function, expected: 6, actual: bytes.len() } }
+    let count = word_at(bytes, 3)
+    let .Some(checked) = WriteRegisterCount.check(count) else { fail RequestError.InvalidCount { function, count } }
+    expect_data(function, bytes, count.to_u64() * 2)?
+    let range = WriteRegisterRange.new(word_at(bytes, 1), checked) catch { LimitError.AddressOverflow { .. } | LimitError.InvalidCount { .. } => fail overflow(function, bytes) }
+    RegisterWrite { range, values: registers_from(bytes[6..]) }
+}
+
+/// Reads a request. Checks run in the specification's order: function, count and length, then address.
+pub fn Request.decode(pdu: Pdu) -> Request fails { RequestError } {
+    let bytes = pdu.bytes()
+    let code = bytes[0]
+    let .Some(function) = FunctionCode.check(code) else { fail RequestError.InvalidFunction { code } }
+    match code {
+        1 => Request.ReadCoils(read_coil_range(function, bytes)?),
+        2 => Request.ReadDiscreteInputs(read_coil_range(function, bytes)?),
+        3 => Request.ReadHoldingRegisters(read_register_range(function, bytes)?),
+        4 => Request.ReadInputRegisters(read_register_range(function, bytes)?),
+        5 => {
+            expect_len(function, 5, bytes.len())?
+            let value = word_at(bytes, 3)
+            if value != 0 && value != 0xFF00 { fail RequestError.InvalidCoilValue { value } }
+            Request.WriteSingleCoil { address: word_at(bytes, 1), on: value != 0 }
+        },
+        6 => {
+            expect_len(function, 5, bytes.len())?
+            Request.WriteSingleRegister { address: word_at(bytes, 1), value: word_at(bytes, 3) }
+        },
+        15 => Request.WriteMultipleCoils(coil_write(function, bytes)?),
+        16 => Request.WriteMultipleRegisters(register_write(function, bytes)?),
+        _ => fail RequestError.UnsupportedFunction(function),
+    }
+}
+
+/// The exception response a server sends for `e`, or `.None` when the function code allows none.
+pub fn RequestError.exception(e: RequestError) -> Option<Response> {
+    match e {
+        .InvalidFunction { .. } => .None,
+        .UnsupportedFunction(function) => .Some(Response.Exception { function, code: .IllegalFunction }),
+        .WrongLength { function, .. } => .Some(Response.Exception { function, code: .IllegalDataValue }),
+        .InvalidCount { function, .. } => .Some(Response.Exception { function, code: .IllegalDataValue }),
+        .InvalidCoilValue { .. } => .Some(Response.Exception { function: 5, code: .IllegalDataValue }),
+        .AddressOverflow { function, .. } => .Some(Response.Exception { function, code: .IllegalDataAddress }),
+    }
+}

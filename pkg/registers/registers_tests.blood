@@ -1,0 +1,111 @@
+namespace aedr.registers
+
+/// Every answer shows which operation gave it, for which unit and range.
+priv layer Probe: RegisterMap {
+    fn read_coils(unit: u8, range: aedr.codec.ReadCoilRange) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+        if range.address() == 9 { return coils([true])? }
+        coils([unit == 7, range.address() == 3, true])?
+    }
+    fn read_discrete_inputs(unit: u8, range: aedr.codec.ReadCoilRange) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+        coils([unit == 7, range.address() == 3, false])?
+    }
+    fn read_holding_registers(unit: u8, range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+        if range.address() == 9 { return registers([1, 2, 3])? }
+        registers([unit.to_u16(), range.address()])?
+    }
+    fn read_input_registers(unit: u8, range: aedr.codec.ReadRegisterRange) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+        registers([range.address(), unit.to_u16()])?
+    }
+    /// Accepts exactly on, off at address 3, or on at address 4.
+    fn write_coils(unit: u8, write: aedr.codec.CoilWrite) fails { aedr.codec.ExceptionCode } {
+        let first = write.range().address() == 3 && write.values() == [true, false]
+        let single = write.range().address() == 4 && write.values() == [true]
+        if unit != 7 || !(first || single) { fail aedr.codec.ExceptionCode.IllegalDataAddress }
+    }
+    fn write_registers(unit: u8, write: aedr.codec.RegisterWrite) fails { aedr.codec.ExceptionCode } {
+        let first = write.range().address() == 3 && write.values() == [5, 6]
+        let single = write.range().address() == 4 && write.values() == [8]
+        if unit != 7 || !(first || single) { fail aedr.codec.ExceptionCode.ServerDeviceBusy }
+    }
+}
+
+priv layer Empty: RegisterMap {}
+
+priv fn coils(move v: Vec<bool>) -> aedr.codec.CoilValues fails { aedr.codec.ExceptionCode } {
+    aedr.codec.CoilValues.new(move v) catch { _ => fail aedr.codec.ExceptionCode.MemoryParityError }
+}
+
+priv fn registers(move v: Vec<u16>) -> aedr.codec.RegisterValues fails { aedr.codec.ExceptionCode } {
+    aedr.codec.RegisterValues.new(move v) catch { _ => fail aedr.codec.ExceptionCode.MemoryParityError }
+}
+
+priv fn asked(request: aedr.codec.Request) -> Option<aedr.codec.Response> needs { RegisterMap } { answer(7, request.encode()) }
+
+/// One request of each function, with the ranges `Probe` expects.
+priv fn every_request() -> Vec<aedr.codec.Request> fails { aedr.codec.LimitError } {
+    [
+        .ReadCoils(aedr.codec.ReadCoilRange.new(3, 3)?),
+        .ReadDiscreteInputs(aedr.codec.ReadCoilRange.new(3, 3)?),
+        .ReadHoldingRegisters(aedr.codec.ReadRegisterRange.new(3, 2)?),
+        .ReadInputRegisters(aedr.codec.ReadRegisterRange.new(3, 2)?),
+        .WriteSingleCoil { address: 4, on: true },
+        .WriteSingleRegister { address: 4, value: 8 },
+        .WriteMultipleCoils(aedr.codec.CoilWrite.new(3, [true, false])?),
+        .WriteMultipleRegisters(aedr.codec.RegisterWrite.new(3, [5, 6])?),
+    ]
+}
+
+test "each function reaches its own operation" {
+    let want: Vec<aedr.codec.Response> = [
+        .ReadCoils(aedr.codec.CoilValues.new([true, true, true])?),
+        .ReadDiscreteInputs(aedr.codec.CoilValues.new([true, true, false])?),
+        .ReadHoldingRegisters(aedr.codec.RegisterValues.new([7, 3])?),
+        .ReadInputRegisters(aedr.codec.RegisterValues.new([3, 7])?),
+        .WriteSingleCoil { address: 4, on: true },
+        .WriteSingleRegister { address: 4, value: 8 },
+        .WriteMultipleCoils(aedr.codec.WriteCoilRange.new(3, 2)?),
+        .WriteMultipleRegisters(aedr.codec.WriteRegisterRange.new(3, 2)?),
+    ]
+    let requests = every_request()?
+    provide { Probe } {
+        for i in 0..8 { assert asked(requests[i]) == .Some(want[i].clone()) }
+    }
+}
+
+test "an operation left out is an illegal function" {
+    let requests = every_request()?
+    provide { Empty } {
+        for r in requests { assert asked(r) == .Some(aedr.codec.Response.Exception { function: r.function(), code: .IllegalFunction }) }
+    }
+}
+
+test "a failure becomes its exception" {
+    provide { Probe } {
+        assert asked(.WriteSingleCoil { address: 1, on: true }) == .Some(aedr.codec.Response.Exception { function: 5, code: .IllegalDataAddress })
+        assert asked(.WriteMultipleRegisters(aedr.codec.RegisterWrite.new(1, [1])?)) == .Some(aedr.codec.Response.Exception { function: 16, code: .ServerDeviceBusy })
+    }
+}
+
+test "the wrong number of values is a device failure" {
+    provide { Probe } {
+        assert asked(.ReadCoils(aedr.codec.ReadCoilRange.new(9, 2)?)) == .Some(aedr.codec.Response.Exception { function: 1, code: .ServerDeviceFailure })
+        assert asked(.ReadHoldingRegisters(aedr.codec.ReadRegisterRange.new(9, 2)?)) == .Some(aedr.codec.Response.Exception { function: 3, code: .ServerDeviceFailure })
+    }
+}
+
+test "malformed requests never reach the application" {
+    provide { Probe } {
+        // Function 0x2B is not implemented; a read of 0 registers is not allowed; 0x83 has no exception.
+        let raw: Vec<Vec<u8>> = [[0x2B, 14], [3, 0, 3, 0, 0], [0x83, 0, 3, 0, 2]]
+        let want: Vec<Option<aedr.codec.Response>> = [
+            .Some(aedr.codec.Response.Exception { function: 0x2B, code: .IllegalFunction }),
+            .Some(aedr.codec.Response.Exception { function: 3, code: .IllegalDataValue }),
+            .None,
+        ]
+        for i in 0..3 {
+            let pdu = aedr.codec.Pdu.from_bytes(raw[i])
+            assert pdu.is_some()
+            if pdu is .Some(p) { assert answer(7, p) == want[i] }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+/// `aedr.demo`: a simulated tank behind a Modbus TCP server, and a client that fills it.
+Package {
+    name: "aedr.demo"
+    src: "."
+    deps: [
+        Dep { name: "aedr.client", caps: [.Net, .Clock] }
+        Dep { name: "aedr.codec" }
+        Dep { name: "aedr.registers" }
+        Dep { name: "aedr.server", caps: [.Net, .Clock] }
+        Dep { name: "aedr.session" }
+        Dep { name: "aedr.tank" }
+    ]
+}

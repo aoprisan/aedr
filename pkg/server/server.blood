@@ -1,0 +1,151 @@
+/// Accepts connections and answers their requests from the `RegisterMap` in scope.
+namespace aedr.server
+
+pub type ConnectionLimit = u16 where self >= 1 && self <= 1024
+
+@derive(Copy)
+pub struct Config {
+    pub address: std.sys.SocketAddr,
+    /// When all are taken, a new connection replaces the one unused the longest.
+    pub max_connections: ConnectionLimit = 8,
+    /// How long a connection may go without a request.
+    pub idle_timeout: std.time.Duration = std.time.seconds(60),
+}
+
+/// A server on one thread. It answers only inside `poll`. `Server.close` must be called.
+pub linear struct Server {
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv connections: Vec<Connection>,
+    priv max_connections: ConnectionLimit,
+    priv idle_ns: u64,
+    /// The poller's name for the next connection. 0 is the listener.
+    priv next_token: u64,
+    priv events: Vec<std.sys.PollEvent>,
+}
+
+/// Starts listening.
+pub fn Server.open(move config: Config) -> Server needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let listener = std.sys.Net.listen(config.address, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    Server {
+        listener: move listener,
+        poller: move poller,
+        connections: Vec.new_linear<Connection>(),
+        max_connections: config.max_connections,
+        idle_ns: std.num.max(config.idle_timeout.ns, 0).to_u64(),
+        next_token: 1,
+        events: [],
+    }
+}
+
+/// The port it listens on, for an address that left the choice to the system.
+pub fn Server.port(s: Server) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(s.listener)? }
+
+/// Answers requests, waiting up to `wait` for the first. Returns how many it answered.
+///
+/// It fails if it cannot wait or cannot accept a connection. The other connections stay usable, so
+/// calling it again is safe.
+pub fn Server.poll(mut s: Server, wait: std.time.Duration) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, aedr.registers.RegisterMap } fails { std.sys.IoError }
+{
+    let until = std.u64.saturating_add(std.sys.Clock.now(), std.num.max(wait.ns, 0).to_u64())
+    loop {
+        let now = std.sys.Clock.now()
+        let wake = std.num.min(until, drop_idle(mut s, now) ?? until)
+        let _ = std.sys.Poll.wait(mut s.poller, mut s.events, .Some(std.u64.saturating_sub(wake, now)))?
+        let answered = serve_ready(mut s)
+        // After serving, so that a request that is already here outlives a newcomer.
+        if s.events.find_index({ e => e.token.raw == 0 }).is_some() { accept(mut s)? }
+        if answered > 0 || std.sys.Clock.now() >= until { return answered }
+    }
+}
+
+/// Closes every connection and stops listening.
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { listener, poller, connections, .. } = move s
+    Vec.drain_with(move connections) { move c => close_connection(move c) }
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Closes the connections that have been idle too long. Returns when the next one will be.
+priv fn drop_idle(mut s: Server, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let next: Option<u64> = .None
+    let at: u64 = 0
+    while at < s.connections.len() {
+        let end = std.u64.saturating_add(s.connections[at].used, s.idle_ns)
+        if end <= now {
+            drop_at(mut s, at)
+        } else {
+            next = .Some(std.num.min(end, next ?? end))
+            at += 1
+        }
+    }
+    next
+}
+
+/// Serves every connection the last wait named.
+priv fn serve_ready(mut s: Server) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, aedr.registers.RegisterMap } {
+    let answered: u64 = 0
+    for i in 0..s.events.len() {
+        let token = s.events[i].token.raw
+        for at in 0..s.connections.len() {
+            if s.connections[at].token == token {
+                answered += serve_at(mut s, at)
+                break
+            }
+        }
+    }
+    answered
+}
+
+/// Serves one connection, and closes it if it is finished.
+priv fn serve_at(mut s: Server, at: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, aedr.registers.RegisterMap } {
+    let (answered, open) = serve_connection(mut s.connections[at])
+    if !(open && watch(mut s.poller, mut s.connections[at])) { drop_at(mut s, at) }
+    answered
+}
+
+/// Takes waiting connections, at most as many in a turn as there is room for.
+priv fn accept(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..s.max_connections {
+        let fd = std.sys.Net.accept_nonblocking(s.listener) catch {
+            e => {
+                // The peer may have given up while it waited.
+                if e.is_interrupted() || (e.kind == .Other { code: std.os.ECONNABORTED }) { continue }
+                if would_block(e) { return }
+                fail e
+            }
+        }
+        if s.connections.len() >= s.max_connections.to_u64() { drop_at(mut s, longest_unused(s)) }
+        let token = s.next_token
+        s.next_token += 1
+        let watched = try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+        if watched.is_err() {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        s.connections.push_linear(open_connection(move fd, token, std.sys.Clock.now()))
+    }
+}
+
+priv fn longest_unused(s: Server) -> u64 {
+    let oldest: u64 = 0
+    for at in 1..s.connections.len() {
+        if s.connections[at].used < s.connections[oldest].used { oldest = at }
+    }
+    oldest
+}
+
+priv fn drop_at(mut s: Server, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    let taken = s.connections.try_remove(at)
+    if move taken is .Some(c) {
+        std.sys.Poll.deregister_fd(mut s.poller, c.fd.borrow()) ?? ()
+        close_connection(move c)
+    }
+}

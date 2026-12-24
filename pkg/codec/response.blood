@@ -1,0 +1,126 @@
+/// Responses, read against the request they answer.
+namespace aedr.codec
+
+@derive(Eq, Show)
+pub enum Response {
+    ReadCoils(CoilValues),
+    ReadDiscreteInputs(CoilValues),
+    ReadHoldingRegisters(RegisterValues),
+    ReadInputRegisters(RegisterValues),
+    WriteSingleCoil { address: u16, on: bool },
+    WriteSingleRegister { address: u16, value: u16 },
+    WriteMultipleCoils(WriteCoilRange),
+    WriteMultipleRegisters(WriteRegisterRange),
+    Exception { function: FunctionCode, code: ExceptionCode },
+}
+
+/// Why a PDU does not answer the request.
+@derive(Copy, Eq, Show)
+pub enum ResponseError {
+    /// Neither the request's function code nor that code's exception.
+    WrongFunction { expected: FunctionCode, actual: u8 },
+    /// Lengths count the whole PDU. `actual` follows the byte count field when that is what disagrees.
+    WrongLength { expected: u64, actual: u64 },
+    /// A write's response does not repeat what was asked.
+    WrongEcho,
+}
+
+priv fn coil_data(function: u8, v: CoilValues) -> std.bytes.Bytes {
+    let size = packed_len(v.values.len())
+    let out = std.bytes.Bytes.with_capacity(2 + size)
+    out.push_byte(function)
+    out.push_byte(size.to_u8())
+    push_coils(mut out, v.values())
+    out
+}
+
+priv fn register_data(function: u8, v: RegisterValues) -> std.bytes.Bytes {
+    let size = v.values.len() * 2
+    let out = std.bytes.Bytes.with_capacity(2 + size)
+    out.push_byte(function)
+    out.push_byte(size.to_u8())
+    push_registers(mut out, v.values())
+    out
+}
+
+pub fn Response.encode(r: Response) -> Pdu {
+    let out = match r {
+        .ReadCoils(v) => coil_data(1, v),
+        .ReadDiscreteInputs(v) => coil_data(2, v),
+        .ReadHoldingRegisters(v) => register_data(3, v),
+        .ReadInputRegisters(v) => register_data(4, v),
+        .WriteSingleCoil { address, on } => head(5, address, coil_word(on)),
+        .WriteSingleRegister { address, value } => head(6, address, value),
+        .WriteMultipleCoils(q) => head(15, q.address, q.count),
+        .WriteMultipleRegisters(q) => head(16, q.address, q.count),
+        .Exception { function, code } => {
+            let out = std.bytes.Bytes.with_capacity(2)
+            out.push_byte(function + 128)
+            out.push_byte(code.to_u8())
+            out
+        },
+    }
+    Pdu { bytes: std.bytes.Bytes.into_vec(move out) }
+}
+
+priv fn expect_response_len(expected: u64, actual: u64) fails { ResponseError } {
+    if actual != expected { fail ResponseError.WrongLength { expected, actual } }
+}
+
+/// The data of a read response that must carry `size` bytes.
+priv fn read_data(bytes: [u8], size: u64) -> [u8] fails { ResponseError } {
+    if bytes.len() < 2 { fail ResponseError.WrongLength { expected: 2 + size, actual: bytes.len() } }
+    expect_response_len(2 + size, 2 + bytes[1].to_u64())?
+    expect_response_len(2 + size, bytes.len())?
+    bytes[2..]
+}
+
+priv fn read_coils(bytes: [u8], q: ReadCoilRange) -> CoilValues fails { ResponseError } {
+    let count = q.count.to_u64()
+    let data = read_data(bytes, packed_len(count))?
+    CoilValues { values: coils_from(data, count) }
+}
+
+priv fn read_registers(bytes: [u8], q: ReadRegisterRange) -> RegisterValues fails { ResponseError } {
+    let data = read_data(bytes, q.count.to_u64() * 2)?
+    RegisterValues { values: registers_from(data) }
+}
+
+priv fn expect_echo(bytes: [u8], first: u16, second: u16) fails { ResponseError } {
+    expect_response_len(5, bytes.len())?
+    if word_at(bytes, 1) != first || word_at(bytes, 3) != second { fail ResponseError.WrongEcho }
+}
+
+/// Reads `pdu` as the answer to `request`.
+pub fn Response.decode(pdu: Pdu, request: Request) -> Response fails { ResponseError } {
+    let bytes = pdu.bytes()
+    let expected = request.function()
+    let actual = bytes[0]
+    if actual == expected + 128 {
+        expect_response_len(2, bytes.len())?
+        return Response.Exception { function: expected, code: ExceptionCode.from_u8(bytes[1]) }
+    }
+    if actual != expected { fail ResponseError.WrongFunction { expected, actual } }
+    match request {
+        .ReadCoils(q) => Response.ReadCoils(read_coils(bytes, q)?),
+        .ReadDiscreteInputs(q) => Response.ReadDiscreteInputs(read_coils(bytes, q)?),
+        .ReadHoldingRegisters(q) => Response.ReadHoldingRegisters(read_registers(bytes, q)?),
+        .ReadInputRegisters(q) => Response.ReadInputRegisters(read_registers(bytes, q)?),
+        .WriteSingleCoil { address, on } => {
+            expect_echo(bytes, address, coil_word(on))?
+            Response.WriteSingleCoil { address, on }
+        },
+        .WriteSingleRegister { address, value } => {
+            expect_echo(bytes, address, value)?
+            Response.WriteSingleRegister { address, value }
+        },
+        .WriteMultipleCoils(w) => {
+            expect_echo(bytes, w.range.address, w.range.count)?
+            Response.WriteMultipleCoils(w.range)
+        },
+        .WriteMultipleRegisters(w) => {
+            expect_echo(bytes, w.range.address, w.range.count)?
+            Response.WriteMultipleRegisters(w.range)
+        },
+    }
+}

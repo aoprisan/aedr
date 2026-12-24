@@ -1,0 +1,16 @@
+/// `aedr.server`: a Modbus TCP server over `std.sys` Net, Poll and Clock.
+Package {
+    name: "aedr.server"
+    src: "."
+    caps: [.Net, .Clock]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "aedr.codec" }
+        Dep { name: "aedr.registers" }
+    ]
+    test_deps: [
+        Dep { name: "aedr.client", caps: [.Net, .Clock] }
+        Dep { name: "aedr.session" }
+        Dep { name: "aedr.tank" }
+    ]
+}

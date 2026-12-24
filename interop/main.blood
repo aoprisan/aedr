@@ -1,0 +1,108 @@
+namespace aedr.interop
+
+/// A line of input that is not a command.
+priv struct BadLine { line: str }
+
+/// Reads `UNIT FUNCTION ADDRESS ...`, followed by a count for reads or the values for writes.
+priv fn parse_command(line: str) -> (u8, aedr.codec.Request) fails { BadLine } {
+    let n: Vec<u16> = []
+    for word in line.split(" ") {
+        n.push((std.num.parse_u64(word) catch { _ => fail BadLine { line: line.clone() } }).to_u16())
+    }
+    if n.len() < 4 { fail BadLine { line: line.clone() } }
+    let address = n[2]
+    let values = n.slice(3, n.len())
+    let bits: Vec<bool> = []
+    for v in values { bits.push(v == 1) }
+    let request: aedr.codec.Request = try {
+        match n[1] {
+            1 => .ReadCoils(aedr.codec.ReadCoilRange.new(address, aedr.codec.ReadCoilCount.check(n[3]) ?? fail BadLine { line: line.clone() })?),
+            2 => .ReadDiscreteInputs(aedr.codec.ReadCoilRange.new(address, aedr.codec.ReadCoilCount.check(n[3]) ?? fail BadLine { line: line.clone() })?),
+            3 => .ReadHoldingRegisters(aedr.codec.ReadRegisterRange.new(address, aedr.codec.ReadRegisterCount.check(n[3]) ?? fail BadLine { line: line.clone() })?),
+            4 => .ReadInputRegisters(aedr.codec.ReadRegisterRange.new(address, aedr.codec.ReadRegisterCount.check(n[3]) ?? fail BadLine { line: line.clone() })?),
+            5 => .WriteSingleCoil { address, on: bits[0] },
+            6 => .WriteSingleRegister { address, value: n[3] },
+            15 => .WriteMultipleCoils(aedr.codec.CoilWrite.new(address, move bits)?),
+            16 => .WriteMultipleRegisters(aedr.codec.RegisterWrite.new(address, move values)?),
+            _ => fail BadLine { line: line.clone() },
+        }
+    } catch { aedr.codec.LimitError.InvalidCount { .. } | aedr.codec.LimitError.AddressOverflow { .. } => fail BadLine { line: line.clone() }, BadLine { line: bad } => fail BadLine { line: bad } }
+    (n[0].to_u8(), request)
+}
+
+priv fn add_bits(mut out: str, v: aedr.codec.CoilValues) { for b in v.values() { out.push(if b { " 1" } else { " 0" }) } }
+priv fn add_registers(mut out: str, v: aedr.codec.RegisterValues) { for r in v.values() { out.push(" $r") } }
+
+priv fn show_result(result: Result<aedr.codec.Response, aedr.session.Error>) -> str {
+    let out = "ok"
+    match result {
+        .Ok(.ReadCoils(v)) => add_bits(mut out, v),
+        .Ok(.ReadDiscreteInputs(v)) => add_bits(mut out, v),
+        .Ok(.ReadHoldingRegisters(v)) => add_registers(mut out, v),
+        .Ok(.ReadInputRegisters(v)) => add_registers(mut out, v),
+        .Ok(.Exception { code, .. }) => out = "exception ${code.to_u8()}",
+        .Ok(_) => {},
+        .Err(e) => out = "error $e",
+    }
+    out
+}
+
+/// Sends every command on standard input, and prints one result per line in the same order.
+priv fn run_client(port: u16, in_flight: aedr.session.InFlightLimit)
+    needs { std.sys.Host } fails { BadLine, std.sys.IoError, std.Malformed }
+{
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let client = aedr.client.Client.new(aedr.client.Config {
+        address: std.sys.SocketAddr.localhost(port),
+        max_in_flight: in_flight,
+        request_timeout: std.time.seconds(10),
+    })
+    defer { let _ = client.close() }
+    let results: Map<aedr.session.RequestId, str> = Map.new()
+    let ids: Vec<aedr.session.RequestId> = []
+    for line in input.to_str()?.lines() {
+        let (unit, request) = parse_command(line)?
+        while ids.len() - results.len() >= in_flight.to_u64() {
+            if client.poll(std.time.seconds(1)) is .Some(c) { results.insert(c.id, show_result(c.result)) }
+        }
+        if (try client.submit(unit, move request)) is .Ok(id) { ids.push(id) }
+    }
+    while results.len() < ids.len() {
+        if client.poll(std.time.seconds(1)) is .Some(c) { results.insert(c.id, show_result(c.result)) }
+    }
+    for id in ids { std.sys.Stdio.write_out(std.bytes.of_str("${results.lookup(id) ?? "missing"}\n"))? }
+}
+
+/// Serves `Memory` on a free port, which it prints first.
+priv fn run_server() needs { std.sys.Host, aedr.registers.RegisterMap } fails { std.sys.IoError } {
+    let server = aedr.server.Server.open(aedr.server.Config { address: std.sys.SocketAddr.localhost(0) })?
+    defer server.close()
+    std.sys.Stdio.write_out(std.bytes.of_str("${server.port()?}\n"))?
+    while true { let _ = server.poll(std.time.seconds(1))? }
+}
+
+/// `server`, or `client PORT IN_FLIGHT`.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    try {
+        if args.len() == 1 && args[0] == "server" {
+            provide { Memory } { run_server()? }
+        } else if args.len() == 3 && args[0] == "client" {
+            let .Some(limit) = aedr.session.InFlightLimit.check(std.num.parse_u64(args[2])?.to_u16()) else {
+                std.sys.Stdio.eprintln("IN_FLIGHT is 1 to 16")
+                return 2
+            }
+            run_client(std.num.parse_u64(args[1])?.to_u16(), limit)?
+        } else {
+            std.sys.Stdio.eprintln("usage: server | client PORT IN_FLIGHT")
+            return 2
+        }
+        0
+    } catch {
+        BadLine { line } => { std.sys.Stdio.eprintln("bad command: $line"); 1 }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("I/O error: $kind"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bad number or text"); 1 }
+        std.Overflow { .. } => { std.sys.Stdio.eprintln("number too large"); 1 }
+    }
+}

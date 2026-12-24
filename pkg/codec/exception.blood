@@ -1,0 +1,50 @@
+/// Exception codes a server answers with.
+namespace aedr.codec
+
+/// A code the specification gives no name.
+pub type UnnamedExceptionCode = u8 where self == 0 || self == 7 || self == 9 || self >= 12
+
+@derive(Copy, Eq, Show)
+pub enum ExceptionCode {
+    IllegalFunction,
+    IllegalDataAddress,
+    IllegalDataValue,
+    ServerDeviceFailure,
+    Acknowledge,
+    ServerDeviceBusy,
+    MemoryParityError,
+    GatewayPathUnavailable,
+    GatewayTargetFailedToRespond,
+    Unnamed(UnnamedExceptionCode),
+}
+
+pub fn ExceptionCode.to_u8(c: ExceptionCode) -> u8 {
+    match c {
+        .IllegalFunction => 1,
+        .IllegalDataAddress => 2,
+        .IllegalDataValue => 3,
+        .ServerDeviceFailure => 4,
+        .Acknowledge => 5,
+        .ServerDeviceBusy => 6,
+        .MemoryParityError => 8,
+        .GatewayPathUnavailable => 10,
+        .GatewayTargetFailedToRespond => 11,
+        .Unnamed(code) => code,
+    }
+}
+
+pub fn ExceptionCode.from_u8(code: u8) -> ExceptionCode {
+    match code {
+        1 => .IllegalFunction,
+        2 => .IllegalDataAddress,
+        3 => .IllegalDataValue,
+        4 => .ServerDeviceFailure,
+        5 => .Acknowledge,
+        6 => .ServerDeviceBusy,
+        8 => .MemoryParityError,
+        10 => .GatewayPathUnavailable,
+        11 => .GatewayTargetFailedToRespond,
+        // The arms above take every named code, so this constructor's check always holds.
+        _ => .Unnamed(UnnamedExceptionCode(code)),
+    }
+}

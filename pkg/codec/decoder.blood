@@ -1,0 +1,53 @@
+/// Frames out of a byte stream that arrives in pieces of any size.
+namespace aedr.codec
+
+/// Collects bytes and hands out whole frames in order. The result depends only on the bytes, not on
+/// how they were split.
+///
+/// Push what was read, then call `next` until it returns `.None`. After that, fewer than 260 unused
+/// bytes are held.
+pub struct Decoder {
+    priv buffer: std.bytes.Bytes,
+    /// Where the next frame starts in `buffer`.
+    priv start: u64,
+    /// The first bad header. Nothing after it can be trusted.
+    priv failed: Option<FrameError>,
+}
+
+pub fn Decoder.new() -> Decoder { Decoder { buffer: std.bytes.Bytes.new(), start: 0, failed: .None } }
+
+/// Adds bytes read from the stream. Does nothing once `next` has failed.
+pub fn Decoder.push(mut d: Decoder, bytes: [u8]) {
+    if d.failed.is_some() { return }
+    // Moving the rest forward only when it is the smaller part keeps the cost linear.
+    if d.start > 0 && d.start >= d.buffer.len() - d.start {
+        d.buffer.consume(d.start)
+        d.start = 0
+    }
+    d.buffer.push_bytes(bytes)
+}
+
+/// The next whole frame, or `.None` when more bytes are needed.
+///
+/// A bad header fails as soon as its bytes are here. The end of that frame is unknown, so every later
+/// call fails the same way: close the connection and start a new decoder.
+pub fn Decoder.next(mut d: Decoder) -> Option<Frame> fails { FrameError } {
+    if d.failed is .Some(e) { fail e }
+    let size = frame_size(d.buffer.view_of()[d.start..]) catch {
+        e => {
+            d.failed = .Some(e)
+            d.buffer.clear()
+            d.start = 0
+            fail e
+        }
+    }
+    let .Some(n) = size else { return .None }
+    if d.pending() < n { return .None }
+    let frame = Frame.decode(d.buffer.view_of()[d.start..d.start + n])?
+    d.start += n
+    .Some(move frame)
+}
+
+/// Bytes held that no frame has used yet. If this is not 0 when the stream ends, the last frame was
+/// cut short.
+pub fn Decoder.pending(d: Decoder) -> u64 { d.buffer.len() - d.start }

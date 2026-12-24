@@ -1,0 +1,176 @@
+/// Any split of a byte stream gives the same frames, the same error and the same leftover.
+namespace aedr.codec
+
+/// Everything a stream produced.
+@derive(Eq, Show)
+priv struct Outcome { frames: Vec<Frame>, error: Option<FrameError>, pending: u64 }
+
+/// Takes every frame that is ready.
+priv fn drain(mut d: Decoder, mut out: Outcome) {
+    while true {
+        let result = try d.next()
+        match move result {
+            .Ok(.Some(frame)) => out.frames.push(move frame),
+            .Ok(.None) => break,
+            .Err(e) => {
+                out.error = .Some(e)
+                break
+            },
+        }
+    }
+    out.pending = d.pending()
+}
+
+/// Feeds `bytes` with a cut after byte `i` wherever `cuts[i]` is true, draining after each piece.
+priv fn feed(bytes: [u8], cuts: [bool]) -> Outcome {
+    let d = Decoder.new()
+    let out = Outcome { frames: [], error: .None, pending: 0 }
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if cuts[i] || i + 1 == bytes.len() {
+            d.push(bytes[from..i + 1])
+            drain(mut d, mut out)
+            from = i + 1
+        }
+    }
+    out
+}
+
+/// The outcome of `bytes` for each of the 2^(n-1) ways to split them is `want`.
+priv fn every_split_gives(bytes: [u8], want: Outcome) needs { std.test.Asserts } {
+    let n = bytes.len()
+    let cuts: Vec<bool> = []
+    for _ in 0..n { cuts.push(false) }
+    let ways: u64 = 1
+    for _ in 1..n { ways *= 2 }
+    for way in 0..ways {
+        let rest = way
+        for i in 0..n - 1 {
+            cuts[i] = rest % 2 == 1
+            rest = rest / 2
+        }
+        assert feed(bytes, cuts) == want
+    }
+}
+
+priv fn small_frame(transaction: u16, bytes: [u8]) -> Frame fails { NotFound } {
+    Frame { transaction, unit: 9, pdu: pdu_of(bytes)? }
+}
+
+test "every split of two frames" {
+    let bytes: Vec<u8> = [0, 1, 0, 0, 0, 2, 9, 7, 0, 2, 0, 0, 0, 3, 9, 0x83, 2]
+    let frames: Vec<Frame> = [small_frame(1, [7])?, small_frame(2, [0x83, 2])?]
+    every_split_gives(bytes, Outcome { frames, error: .None, pending: 0 })
+}
+
+test "every split of a frame and a cut-off one" {
+    let bytes: Vec<u8> = [0, 1, 0, 0, 0, 2, 9, 7, 0, 2, 0, 0, 0, 3, 9, 0x83]
+    let frames: Vec<Frame> = [small_frame(1, [7])?]
+    every_split_gives(bytes, Outcome { frames, error: .None, pending: 8 })
+}
+
+test "every split of a frame and a bad header" {
+    let frames: Vec<Frame> = [small_frame(1, [7])?]
+    let protocol: Vec<u8> = [0, 1, 0, 0, 0, 2, 9, 7, 0, 2, 0, 5, 0, 2, 9, 7]
+    every_split_gives(protocol, Outcome { frames: frames.clone(), error: .Some(.InvalidProtocol { protocol: 5 }), pending: 0 })
+    let length: Vec<u8> = [0, 1, 0, 0, 0, 2, 9, 7, 0, 2, 0, 0, 0, 1, 9, 7]
+    every_split_gives(length, Outcome { frames, error: .Some(.InvalidLength { length: 1 }), pending: 0 })
+}
+
+test "a bad header fails before the frame is complete" {
+    let d = Decoder.new()
+    d.push([0, 1, 1])
+    assert d.next()?.is_none()
+    d.push([0])
+    assert (try d.next()) == .Err(FrameError.InvalidProtocol { protocol: 256 })
+    let e = Decoder.new()
+    e.push([0, 1, 0, 0, 1])
+    assert e.next()?.is_none()
+    e.push([0])
+    assert (try e.next()) == .Err(FrameError.InvalidLength { length: 256 })
+}
+
+test "a failed decoder stays failed and keeps nothing" {
+    let d = Decoder.new()
+    d.push([0, 1, 0, 5])
+    assert (try d.next()).is_err()
+    d.push([0, 1, 0, 0, 0, 2, 9, 7])
+    assert (try d.next()) == .Err(FrameError.InvalidProtocol { protocol: 5 })
+    assert d.pending() == 0
+}
+
+test "pushing before draining gives the same frames" {
+    let d = Decoder.new()
+    let bytes = small_frame(1, [7])?.encode()
+    for _ in 0..5u64 { d.push(bytes) }
+    // Drain a little between pushes, so the unread part moves inside the buffer.
+    for _ in 0..4u64 { assert d.next()? == .Some(small_frame(1, [7])?) }
+    d.push(bytes)
+    assert d.pending() == 16
+    for _ in 0..2u64 { assert d.next()? == .Some(small_frame(1, [7])?) }
+    assert d.next()?.is_none()
+    d.push([])
+    assert d.next()?.is_none() && d.pending() == 0
+}
+
+test "the largest frame arrives one byte at a time" {
+    let body: Vec<u8> = []
+    for i in 0..253u64 { body.push(i.to_u8()) }
+    let frame = small_frame(65535, body)?
+    let bytes = frame.encode()
+    let d = Decoder.new()
+    for i in 0..259u64 {
+        d.push(bytes[i..i + 1])
+        assert d.next()?.is_none() && d.pending() == i + 1
+    }
+    d.push(bytes[259..])
+    assert d.next()? == .Some(move frame)
+}
+
+priv fn draw_cuts(mut t: std.Tape, n: u64) -> Vec<bool> {
+    // From mostly whole to one byte at a time.
+    let one_in = t.uint_span(1, 100)
+    let out: Vec<bool> = []
+    for _ in 0..n { out.push(t.pick(one_in) == 0) }
+    out
+}
+
+test "random splits of random frames give those frames" {
+    verify.property(name: "split_frames", seed: 7, trials: 500) { mut t =>
+        let bytes: Vec<u8> = []
+        let frames: Vec<Frame> = []
+        for _ in 0..t.uint_span(0, 8) {
+            let pdu = (draw_request(mut t) ?? Request.WriteSingleCoil { address: 0, on: false }).encode()
+            let frame = Frame { transaction: t.pick(65536).to_u16(), unit: t.pick(256).to_u8(), pdu }
+            for b in frame.encode() { bytes.push(b) }
+            frames.push(move frame)
+        }
+        // Half the streams end inside one more frame.
+        let tail: Vec<u8> = [0, 1, 0, 0, 0, 200, 9]
+        tail.truncate(if t.bool() { t.pick(8) } else { 0 })
+        for b in tail { bytes.push(b) }
+        feed(bytes, draw_cuts(mut t, bytes.len())) == Outcome { frames, error: .None, pending: tail.len() }
+    }
+}
+
+test "random splits of damaged streams agree" {
+    verify.property(name: "split_damaged", seed: 8, trials: 1000) { mut t =>
+        let bytes: Vec<u8> = []
+        for _ in 0..t.uint_span(1, 6) {
+            let frame = Frame { transaction: 1, unit: 1, pdu: (draw_request(mut t) ?? Request.WriteSingleCoil { address: 0, on: false }).encode() }
+            for b in frame.encode() { bytes.push(b) }
+        }
+        for _ in 0..t.uint_span(1, 3) {
+            let at = t.pick(bytes.len())
+            bytes[at] = t.pick(256).to_u8()
+        }
+        let none: Vec<bool> = []
+        for _ in 0..bytes.len() { none.push(false) }
+        let whole = feed(bytes, none)
+        // Nothing is lost: the frames, then the leftover, are the stream.
+        let used: u64 = 0
+        for f in whole.frames { used += f.encode().len() }
+        let complete = whole.error.is_some() || used + whole.pending == bytes.len()
+        complete && feed(bytes, draw_cuts(mut t, bytes.len())) == whole
+    }
+}

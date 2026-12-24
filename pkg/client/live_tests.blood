@@ -1,0 +1,57 @@
+/// The client over a real loopback socket, with the server on another thread.
+namespace aedr.client
+
+/// Answers `count` writes on one connection, then closes it.
+priv fn answer(listener: std.os.Fd, count: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let decoder = aedr.codec.Decoder.new()
+    let left = count
+    while left > 0 {
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(fd, mut bytes, 4096)? == 0 { return }
+        decoder.push(bytes.view_of())
+        while (try decoder.next()) is .Ok(.Some(frame)) {
+            // A write's reply repeats the request.
+            let _ = std.sys.Net.send_vectored2(fd, frame.encode(), [])?
+            left -= 1
+        }
+    }
+}
+
+test "calls work over real sockets, across a server that hangs up" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let good: u64 = 0
+        scope {
+            let server: std.tasks.Task<(), std.sys.IoError> = fork {
+                answer(listener, 3)?
+                answer(listener, 3)?
+            }
+            let c = Client.new(Config { address: std.sys.SocketAddr.localhost(port), request_timeout: std.time.seconds(5) })
+            defer { let _ = Client.close(move c) }
+            for n in 0..6u16 {
+                if (try c.call(1, write(n))) == .Ok(written(n)) { good += 1 }
+                // Waits for the server's hang-up, so that no request is offered to a dead connection.
+                while n % 3 == 2 && c.socket.is_some() { let _ = c.poll(std.time.millis(1)) }
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move server)
+            assert joined.is_ok()
+        }
+        assert good == 6
+    }
+}
+
+test "a refused connection ends as not sent" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        // Bound and closed again, so nothing listens there.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        std.sys.Net.close(move listener)?
+        let c = Client.new(Config { address: std.sys.SocketAddr.localhost(port), request_timeout: std.time.millis(150) })
+        defer { let _ = Client.close(move c) }
+        assert (try c.call(1, write(1))) == .Err(aedr.session.Error.NotSent(.ConnectFailed))
+    }
+}

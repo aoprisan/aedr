@@ -1,0 +1,479 @@
+/// Every order of events in a small setting, first in a model and then in the real `Session`.
+///
+/// Three requests, each a read or a write, share a limit of two in flight. A connection has two
+/// transaction ids, so running out of them is part of the model. The network may cut a frame short,
+/// answer late, repeatedly, wrongly or never, send garbage, and hang up at any time. It delivers a
+/// reply only on the connection that carried the request, as TCP does.
+namespace aedr.session
+
+priv const LIMIT: u64 = 2
+priv const IDS: u8 = 2
+/// The first id of each connection to the real session, so that it has only `IDS` of them left.
+priv const FIRST_ID: u64 = 65534
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum End { Answered { from: u8 }, NotSent, NoReply, Unknown }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum At { New, Waiting, Sending { id: u8 }, Sent { id: u8 }, Ended { end: End } }
+
+/// One request. `offers` counts how often it was given to a connection, and `ends` how often it ended.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct Req { write: bool, at: At, offers: u8, ends: u8 }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum Wire { Down, Open, Retiring, Broken, Closed }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct World {
+    a: Req,
+    b: Req,
+    c: Req,
+    wire: Wire,
+    next_id: u8,
+    /// The replies the server can send on this connection, now or again: bit `3 * id + request`.
+    replies: u8,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum Act {
+    Submit { write: bool },
+    Connect,
+    /// Offers part of the next frame.
+    Start,
+    /// The connection takes the rest of it.
+    Finish,
+    Reply { id: u8, from: u8 },
+    /// A reply with a good id and bad contents.
+    WrongReply { id: u8 },
+    Garbage,
+    HangUp,
+    /// The oldest deadline passes, or all of them.
+    Timeout { all: bool },
+    Close,
+}
+
+/// A planted mistake, to show that the checks notice it.
+@derive(Copy, Eq)
+priv enum Bug { None, ReuseIds, AnswerTwice, Retry, HalfSentIsNotSent, NoLimit, ForgetTimeout }
+
+@derive(Copy)
+priv struct Client { bug: Bug }
+
+priv fn req(w: World, k: u8) -> Req { if k == 0 { w.a } else if k == 1 { w.b } else { w.c } }
+
+priv fn set_req(mut w: World, k: u8, r: Req) { if k == 0 { w.a = r } else if k == 1 { w.b = r } else { w.c = r } }
+
+priv fn is_pending(r: Req) -> bool { r.at is .Waiting | .Sending { .. } | .Sent { .. } }
+priv fn is_offered(r: Req) -> bool { r.at is .Sending { .. } | .Sent { .. } }
+
+priv fn pending(w: World) -> u64 {
+    let n: u64 = 0
+    for k in 0..3u8 { if is_pending(req(w, k)) { n += 1 } }
+    n
+}
+
+priv fn finish_as(mut w: World, k: u8, end: End) {
+    let r = req(w, k)
+    r.at = .Ended { end }
+    r.ends += 1
+    set_req(mut w, k, r)
+}
+
+/// Ends a request that got no usable answer.
+priv fn give_up(m: Client, mut w: World, k: u8) {
+    let r = req(w, k)
+    // A client that retries could still be honest about it.
+    let unsent = (r.at is .Waiting && r.offers == 0) || (m.bug is .HalfSentIsNotSent && r.at is .Sending { .. })
+    finish_as(mut w, k, if unsent { .NotSent } else if r.write { .Unknown } else { .NoReply })
+}
+
+/// The connection is of no more use: whatever was offered to it ends.
+priv fn cut(m: Client, mut w: World, wire: Wire) {
+    for k in 0..3u8 {
+        let r = req(w, k)
+        if !is_offered(r) { continue }
+        if m.bug is .Retry && r.offers < 2 {
+            r.at = .Waiting
+            set_req(mut w, k, r)
+        } else {
+            give_up(m, mut w, k)
+        }
+    }
+    w.wire = wire
+    w.next_id = 0
+    w.replies = 0
+}
+
+priv fn offer_next(m: Client, mut w: World) {
+    for k in 0..3u8 {
+        let r = req(w, k)
+        if !(r.at is .Waiting) { continue }
+        let id = w.next_id
+        if m.bug is .ReuseIds {
+            id = 0
+            for j in 0..3u8 { if (req(w, j).at == .Sent { id }) { id += 1 } }
+        } else {
+            if w.next_id == IDS {
+                w.wire = .Retiring
+                return
+            }
+            w.next_id += 1
+        }
+        r.at = .Sending { id }
+        r.offers += 1
+        set_req(mut w, k, r)
+        return
+    }
+}
+
+priv fn time_out(m: Client, mut w: World, all: bool) {
+    let cut_short = false
+    for k in 0..3u8 {
+        let r = req(w, k)
+        if !is_pending(r) { continue }
+        if is_offered(r) && w.wire is .Open { w.wire = .Retiring }
+        if r.at is .Sending { .. } { cut_short = true }
+        give_up(m, mut w, k)
+        if !all { break }
+    }
+    if cut_short { cut(m, mut w, .Broken) }
+}
+
+/// The request that waits for a reply with this id.
+priv fn waiting_for(w: World, id: u8) -> Option<u8> {
+    for k in 0..3u8 { if (req(w, k).at == .Sent { id }) { return .Some(k) } }
+    .None
+}
+
+priv fn has_sending(w: World) -> bool {
+    for k in 0..3u8 { if req(w, k).at is .Sending { .. } { return true } }
+    false
+}
+
+priv fn can_receive(w: World) -> bool { w.wire is .Open | .Retiring }
+
+priv fn move_on(m: Client, before: World, act: Act) -> Option<World> {
+    let w = before
+    if w.wire is .Closed { return .None }
+    match act {
+        .Submit { write } => {
+            let next: Option<u8> = .None
+            for k in 0..3u8 { if next.is_none() && req(w, k).at is .New { next = .Some(k) } }
+            let .Some(k) = next else { return .None }
+            if pending(w) >= LIMIT && !(m.bug is .NoLimit) { return .None }
+            set_req(mut w, k, Req { write, at: .Waiting, offers: 0, ends: 0 })
+        },
+        .Connect => {
+            if !(w.wire is .Down) { return .None }
+            w.wire = .Open
+        },
+        .Start => {
+            let waits = false
+            for k in 0..3u8 { if req(w, k).at is .Waiting { waits = true } }
+            if !(w.wire is .Open) || has_sending(w) || !waits { return .None }
+            offer_next(m, mut w)
+        },
+        .Finish => {
+            if !has_sending(w) { return .None }
+            for k in 0..3u8 {
+                let r = req(w, k)
+                if r.at is .Sending { id } {
+                    r.at = .Sent { id }
+                    set_req(mut w, k, r)
+                    w.replies = w.replies | (1u8 << (3 * id + k))
+                }
+            }
+        },
+        .Reply { id, from } => {
+            if !can_receive(w) || w.replies & (1u8 << (3 * id + from)) == 0 { return .None }
+            if waiting_for(w, id) is .Some(k) {
+                finish_as(mut w, k, .Answered { from })
+            } else if m.bug is .AnswerTwice && req(w, from).ends < 2 {
+                finish_as(mut w, from, .Answered { from })
+            }
+        },
+        .WrongReply { id } => {
+            if !can_receive(w) || (w.replies >> (3 * id)) & 7 == 0 { return .None }
+            if waiting_for(w, id) is .Some(k) { give_up(m, mut w, k) }
+        },
+        .Garbage => {
+            if !can_receive(w) { return .None }
+            cut(m, mut w, .Broken)
+        },
+        .HangUp => {
+            if w.wire is .Down { return .None }
+            cut(m, mut w, .Down)
+        },
+        .Timeout { all } => {
+            if pending(w) == 0 || m.bug is .ForgetTimeout { return .None }
+            time_out(m, mut w, all)
+        },
+        .Close => {
+            for k in 0..3u8 { if is_pending(req(w, k)) { give_up(m, mut w, k) } }
+            w.wire = .Closed
+            w.next_id = 0
+            w.replies = 0
+        },
+    }
+    .Some(w)
+}
+
+priv fn fresh() -> World {
+    let r = Req { write: false, at: .New, offers: 0, ends: 0 }
+    World { a: r, b: r, c: r, wire: .Down, next_id: 0, replies: 0 }
+}
+
+priv fn breaks_rule(mut broken: Vec<verify.FailureId>, rule: str) {
+    broken.push(verify.FailureId.invariant(rule, .Custom("broken")))
+}
+
+impl verify.Named<Act> for Client {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+impl verify.Model<World, Act> for Client {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(fresh()) }
+
+    fn actions(m: Self, w: World, mut out: Vec<Act>) {
+        let all: Vec<Act> = [.Connect, .Start, .Finish, .Garbage, .HangUp, .Timeout { all: false }, .Timeout { all: true }, .Close]
+        for id in 0..2u8 {
+            all.push(.WrongReply { id })
+            for from in 0..3u8 { all.push(.Reply { id, from }) }
+        }
+        for a in all { if move_on(m, w, a).is_some() { out.push(a) } }
+        // Offered at the limit too, where the session has to refuse it.
+        if !(w.wire is .Closed) && w.c.at is .New {
+            out.push(.Submit { write: true })
+            out.push(.Submit { write: false })
+        }
+    }
+
+    fn step(m: Self, w: World, a: Act) -> Option<World> { move_on(m, w, a) }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        for k in 0..3u8 {
+            let r = req(w, k)
+            if r.ends > 1 || (r.ends == 1) != (r.at is .Ended { .. }) { breaks_rule(mut broken, "ends once") }
+            if r.offers > 1 { breaks_rule(mut broken, "never repeated") }
+            if r.at is .Ended { end } {
+                let honest = match end {
+                    .Answered { from } => from == k,
+                    .NotSent => r.offers == 0,
+                    .NoReply => r.offers == 1 && !r.write,
+                    .Unknown => r.offers == 1 && r.write,
+                }
+                if !honest { breaks_rule(mut broken, if end is .Answered { .. } { "own answer" } else { "honest error" }) }
+            }
+        }
+        if pending(w) > LIMIT { breaks_rule(mut broken, "limit") }
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Claim { Submitted { k: u8 }, Ended { k: u8 } }
+
+/// The only thing the client is assumed to do in the end: notice that a deadline has passed.
+@derive(Copy, Eq, Ord, Hash)
+priv enum Law { Timeout }
+
+impl verify.Temporal<World, Act, Claim, Law> for Client {
+    fn law(_m: Self, a: Act) -> Option<Law> { if a is .Timeout { .. } { .Some(.Timeout) } else { .None } }
+    fn holds(_m: Self, p: Claim, w: World) -> bool {
+        match p {
+            .Submitted { k } => !(req(w, k).at is .New),
+            .Ended { k } => req(w, k).at is .Ended { .. },
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Claim>>, mut fair: Vec<verify.Fairness<Law>>) {
+        for k in 0..3u8 { props.push(.LeadsTo { trigger: .Submitted { k }, response: .Ended { k } }) }
+        fair.push(.Weak { law: .Timeout })
+    }
+}
+
+priv fn spec_of(bug: Bug) -> verify.Spec<Client, World, Act, verify.Exact<Client, World>> { verify.spec<Client, World, Act>(Client { bug }) }
+
+test "in every order of events, each request ends once, honestly and with its own answer" {
+    let sp = spec_of(.None)
+    let space = sp.explore(.{ name: "client" })
+    sp.liveness(space, .{ name: "client" })
+}
+
+/// The real session, with only what a server and an application would see around it.
+priv struct Real {
+    session: Session,
+    closed: bool,
+    now: u64,
+    seen: Vec<Req>,
+    /// What the server has read of the current frame, and the replies it can send.
+    inbox: Vec<u8>,
+    replies: u8,
+}
+
+priv fn start_real() -> Real {
+    Real { session: Session.new(2, 1000), closed: false, now: 0, seen: [], inbox: [], replies: 0 }
+}
+
+/// Request `k` uses address `k`, and the answer to a read is `100 + k`.
+priv fn ask(k: u8, write: bool) -> aedr.codec.Request fails { verify.Refused } {
+    if write { return .WriteSingleRegister { address: k.to_u16(), value: 7 } }
+    .ReadHoldingRegisters(aedr.codec.ReadRegisterRange.new(k.to_u16(), 1) catch { _ => fail verify.Refused {} })
+}
+
+priv fn answer_from(k: u8, write: bool) -> aedr.codec.Response fails { verify.Refused } {
+    if write { return .WriteSingleRegister { address: k.to_u16(), value: 7 } }
+    .ReadHoldingRegisters(aedr.codec.RegisterValues.new([100 + k.to_u16()]) catch { _ => fail verify.Refused {} })
+}
+
+/// The request that a response belongs to, from its contents alone.
+priv fn author(r: aedr.codec.Response) -> u8 {
+    match r {
+        .WriteSingleRegister { address, .. } => address.to_u8(),
+        .ReadHoldingRegisters(v) => (v.values()[0] - 100).to_u8(),
+        _ => 99,
+    }
+}
+
+priv fn record(mut real: Real, c: Completion) {
+    let k = c.id.n
+    let end: End = match c.result {
+        .Ok(response) => .Answered { from: author(response) },
+        .Err(.NotSent(_)) => .NotSent,
+        .Err(.NoReply(_)) => .NoReply,
+        .Err(.WriteOutcomeUnknown(_)) => .Unknown,
+    }
+    real.seen[k].at = .Ended { end }
+    real.seen[k].ends += 1
+}
+
+/// Moves bytes from the session to the server. A whole frame lets the server reply.
+priv fn carry(mut real: Real, count: u64) fails { verify.Refused } {
+    let bytes = real.session.output().to_vec()
+    for i in 0..count { real.inbox.push(bytes[i]) }
+    real.session.sent(count)
+    if real.inbox.len() < 12 { return }
+    let frame = aedr.codec.Frame.decode(real.inbox) catch { _ => fail verify.Refused {} }
+    real.inbox.clear()
+    let k = frame.pdu.bytes()[2]
+    let id = (frame.transaction.to_u64() - FIRST_ID).to_u8()
+    real.replies = real.replies | (1u8 << (3 * id + k))
+}
+
+/// What the session should want of its connection in this state.
+priv fn link_for(w: World) -> Link {
+    match w.wire {
+        .Down => if pending(w) == 0 { .Idle } else { .Connect },
+        .Open => .Keep,
+        .Retiring => if is_offered(w.a) || is_offered(w.b) || is_offered(w.c) { .Keep } else { .Close },
+        .Broken | .Closed => .Close,
+    }
+}
+
+impl verify.Sut<World, Act> for Real {
+    fn reset(mut real: Self) { real = start_real() }
+
+    fn apply(mut real: Self, act: Act) fails { verify.Refused } {
+        match act {
+            .Submit { write } => {
+                real.now += 1
+                let k = real.seen.len().to_u8()
+                let id = real.session.submit(real.now, 1, ask(k, write)?) catch { Busy {} => fail verify.Refused {}, e => fail e }
+                if id.n != k.to_u64() { fail verify.Refused {} }
+                real.seen.push(Req { write, at: .Waiting, offers: 0, ends: 0 })
+            },
+            .Connect => {
+                real.session.opened()
+                real.session.next_transaction = FIRST_ID
+            },
+            .Start => if real.session.start_output() {
+                // The frame says which request this is.
+                let k = real.session.output()[9].to_u64()
+                real.seen[k].offers += 1
+                carry(mut real, 5)?
+            },
+            .Finish => {
+                if !real.session.start_output() { fail verify.Refused {} }
+                carry(mut real, real.session.output().len())?
+            },
+            .Reply { id, from } => {
+                let response = answer_from(from, real.seen[from.to_u64()].write)?
+                real.session.received(reply((FIRST_ID + id.to_u64()).to_u16(), 1, response))
+            },
+            .WrongReply { id } => {
+                real.session.received(reply((FIRST_ID + id.to_u64()).to_u16(), 1, .WriteSingleRegister { address: 50, value: 7 }))
+            },
+            .Garbage => real.session.received([0, 0, 9, 9]),
+            .HangUp => {
+                // It may stop in the middle of a reply. That part must not reach the next connection.
+                if real.session.phase is .Open | .Retiring { real.session.received([255, 254, 0, 0, 0]) }
+                real.session.lost(.Disconnected)
+            },
+            .Timeout { all } => {
+                let first = real.session.next_deadline() ?? 0
+                real.now = if all { real.session.pending[real.session.pending.len() - 1].deadline } else { first }
+                // A nanosecond early, nothing may happen.
+                let before = real.session.pending.len()
+                real.session.expire(first - 1)
+                if real.session.pending.len() != before { fail verify.Refused {} }
+                real.session.expire(real.now)
+            },
+            .Close => {
+                let old = std.mem.replace(mut real.session, Session.new(2, 1000))
+                real.closed = true
+                for c in Session.finish_all(move old) { record(mut real, c) }
+            },
+        }
+        while real.session.next_completion() is .Some(c) { record(mut real, c) }
+        if real.closed || real.session.phase is .Down | .Broken {
+            real.inbox.clear()
+            real.replies = 0
+        }
+        if !real.closed && real.session.link() != link_for(real.observe()) { fail verify.Refused {} }
+    }
+
+    fn observe(real: Self) -> World {
+        let w = fresh()
+        for k in 0..real.seen.len() { set_req(mut w, k.to_u8(), real.seen[k]) }
+        for p in real.session.pending {
+            let r = req(w, p.id.n.to_u8())
+            r.at = match p.progress {
+                .Waiting => .Waiting,
+                .Sending { transaction } => .Sending { id: (transaction.to_u64() - FIRST_ID).to_u8() },
+                .Sent { transaction } => .Sent { id: (transaction.to_u64() - FIRST_ID).to_u8() },
+            }
+            set_req(mut w, p.id.n.to_u8(), r)
+        }
+        w.wire = if real.closed { .Closed } else {
+            match real.session.phase { .Down => .Down, .Open => .Open, .Retiring => .Retiring, .Broken => .Broken }
+        }
+        if w.wire is .Open | .Retiring { w.next_id = (real.session.next_transaction - FIRST_ID).to_u8() }
+        w.replies = real.replies
+        w
+    }
+}
+
+test "the real session does what the model does, in every order of events" {
+    let sp = spec_of(.None)
+    let space = sp.explore(.{ name: "client" })
+    let real = start_real()
+    sp.conform(space, mut real, .{ name: "session" })
+}
+
+test "the model notices each planted mistake" {
+    let gates: Vec<(Bug, str)> = [
+        (.ReuseIds, "own answer"),
+        (.AnswerTwice, "ends once"),
+        (.Retry, "never repeated"),
+        (.HalfSentIsNotSent, "honest error"),
+        (.NoLimit, "limit"),
+    ]
+    for (bug, rule) in gates {
+        let proof = spec_of(bug).try_explore(.{ name: "client" }).verdict
+        verify.breaks(rule.clone(), proof, op: .Some(rule.clone()), kind: .Some(.Custom("broken"))).assert_caught()
+    }
+    // Without a deadline, a request can wait forever.
+    let sp = spec_of(.ForgetTimeout)
+    let found = sp.try_explore(.{ name: "client" })
+    found.verdict.assert_proved()
+    verify.breaks("forget timeout", sp.try_liveness(found.space, .{ name: "client" }), kind: .Some(.Liveness)).assert_caught()
+}

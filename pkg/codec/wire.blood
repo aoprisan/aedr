@@ -1,0 +1,37 @@
+/// Big-endian words and packed coils. Callers check lengths first.
+namespace aedr.codec
+
+priv fn word_at(bytes: [u8], at: u64) -> u16 { bytes[at].to_u16() * 256 + bytes[at + 1].to_u16() }
+
+/// Bytes that hold `count` coils.
+priv fn packed_len(count: u64) -> u64 { (count + 7) / 8 }
+
+/// Appends coils, lowest address in the lowest bit, with zeros after the last one.
+priv fn push_coils(mut out: std.bytes.Bytes, values: [bool]) {
+    for i in 0..packed_len(values.len()) {
+        let byte: u8 = 0
+        for bit in 0..8u64 {
+            let at = i * 8 + bit
+            if at < values.len() && values[at] { byte = byte | (1u8 << bit.to_u8()) }
+        }
+        out.push_byte(byte)
+    }
+}
+
+/// The first `count` coils of `bytes`. Later padding bits are ignored.
+priv fn coils_from(bytes: [u8], count: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(count)
+    for i in 0..count { out.push((bytes[i / 8] >> (i % 8).to_u8()) & 1 == 1) }
+    out
+}
+
+priv fn push_registers(mut out: std.bytes.Bytes, values: [u16]) {
+    for value in values { out.push_u16_be(value) }
+}
+
+priv fn registers_from(bytes: [u8]) -> Vec<u16> {
+    let count = bytes.len() / 2
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count { out.push(word_at(bytes, i * 2)) }
+    out
+}

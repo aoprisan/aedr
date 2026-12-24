@@ -1,0 +1,170 @@
+/// Limits at their edges, and the exact error for each kind of bad input.
+namespace aedr.codec
+
+priv fn request_error(bytes: [u8]) -> Option<RequestError> {
+    let .Some(pdu) = Pdu.from_bytes(bytes) else { return .None }
+    let result = try Request.decode(pdu)
+    match result { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn response_error(bytes: [u8], request: Request) -> Option<ResponseError> {
+    let .Some(pdu) = Pdu.from_bytes(bytes) else { return .None }
+    let result = try Response.decode(pdu, request)
+    match result { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn frame_error(bytes: [u8]) -> Option<FrameError> {
+    let result = try Frame.decode(bytes)
+    match result { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+/// The exception a server would send for `bytes`, as function and code bytes.
+priv fn exception_for(bytes: [u8]) -> Vec<u8> {
+    let .Some(e) = request_error(bytes) else { return [] }
+    let .Some(response) = e.exception() else { return [] }
+    response.encode().bytes().to_vec()
+}
+
+priv fn zeros(n: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for _ in 0..n { out.push(0) }
+    out
+}
+
+priv fn offs(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0..n { out.push(false) }
+    out
+}
+
+test "counts stop at the protocol's limits" {
+    let zero: u16 = 0
+    assert ReadCoilCount.check(zero).is_none()
+    assert WriteCoilCount.check(zero).is_none()
+    assert ReadRegisterCount.check(zero).is_none()
+    assert WriteRegisterCount.check(zero).is_none()
+    let n: u16 = 2000
+    assert ReadCoilCount.check(n).is_some() && ReadCoilCount.check(n + 1).is_none()
+    n = 1968
+    assert WriteCoilCount.check(n).is_some() && WriteCoilCount.check(n + 1).is_none()
+    n = 125
+    assert ReadRegisterCount.check(n).is_some() && ReadRegisterCount.check(n + 1).is_none()
+    n = 123
+    assert WriteRegisterCount.check(n).is_some() && WriteRegisterCount.check(n + 1).is_none()
+}
+
+test "a range may end at 65536 and not pass it" {
+    assert (try ReadCoilRange.new(65535, 1)).is_ok()
+    assert (try ReadCoilRange.new(65535, 2)) == .Err(LimitError.AddressOverflow { address: 65535, count: 2 })
+    assert (try ReadRegisterRange.new(65411, 125)).is_ok()
+    assert (try ReadRegisterRange.new(65412, 125)).is_err()
+    assert (try WriteCoilRange.new(63568, 1968)).is_ok()
+    assert (try WriteCoilRange.new(63569, 1968)).is_err()
+    assert (try WriteRegisterRange.new(65413, 123)).is_ok()
+    assert (try WriteRegisterRange.new(65414, 123)).is_err()
+}
+
+test "value lists stop at the protocol's limits" {
+    assert (try RegisterWrite.new(0, zeros(123))).is_ok()
+    assert (try RegisterWrite.new(0, zeros(124))) == .Err(LimitError.InvalidCount { count: 124 })
+    assert (try RegisterWrite.new(0, [])) == .Err(LimitError.InvalidCount { count: 0 })
+    assert (try RegisterWrite.new(65535, zeros(2))) == .Err(LimitError.AddressOverflow { address: 65535, count: 2 })
+    assert (try CoilWrite.new(0, offs(1968))).is_ok()
+    assert (try CoilWrite.new(0, offs(1969))).is_err()
+    assert (try RegisterValues.new(zeros(125))).is_ok()
+    assert (try RegisterValues.new(zeros(126))).is_err()
+    assert (try CoilValues.new(offs(2000))).is_ok()
+    assert (try CoilValues.new(offs(2001))).is_err()
+}
+
+test "a list one past 65536 is not mistaken for one value" {
+    assert (try RegisterValues.new(zeros(65537))) == .Err(LimitError.InvalidCount { count: 65537 })
+    assert (try CoilWrite.new(0, offs(65537))) == .Err(LimitError.InvalidCount { count: 65537 })
+}
+
+test "function codes" {
+    assert request_error([0]) == .Some(.InvalidFunction { code: 0 })
+    assert request_error([0x81, 2]) == .Some(.InvalidFunction { code: 0x81 })
+    assert request_error([0x2B, 0x0E]) == .Some(.UnsupportedFunction(0x2B))
+    assert exception_for([0]) == []
+    assert exception_for([0xFF]) == []
+    assert exception_for([0x2B, 0x0E]) == [0xAB, 1]
+}
+
+test "bad counts, lengths and coil values answer exception 3" {
+    assert request_error([3, 0, 0, 0, 126]) == .Some(.InvalidCount { function: 3, count: 126 })
+    assert exception_for([3, 0, 0, 0, 126]) == [0x83, 3]
+    assert exception_for([1, 0, 0, 0, 0]) == [0x81, 3]
+    assert request_error([3, 0, 0, 0]) == .Some(.WrongLength { function: 3, expected: 5, actual: 4 })
+    assert request_error([3, 0, 0, 0, 1, 0]) == .Some(.WrongLength { function: 3, expected: 5, actual: 6 })
+    assert exception_for([4]) == [0x84, 3]
+    assert request_error([5, 0, 0, 0xFF, 1]) == .Some(.InvalidCoilValue { value: 0xFF01 })
+    assert exception_for([5, 0, 0, 0xFF, 1]) == [0x85, 3]
+    // Two registers need 4 bytes: the byte count disagrees, then the data does.
+    assert request_error([16, 0, 0, 0, 2, 2, 0, 1]) == .Some(.WrongLength { function: 16, expected: 10, actual: 8 })
+    assert request_error([16, 0, 0, 0, 2, 4, 0, 1, 0]) == .Some(.WrongLength { function: 16, expected: 10, actual: 9 })
+    // The right amount of data, with only the byte count wrong.
+    assert request_error([16, 0, 0, 0, 2, 2, 0, 1, 0, 2]) == .Some(.WrongLength { function: 16, expected: 10, actual: 8 })
+    assert request_error([15, 0, 0, 0, 9, 1, 0xFF, 1]) == .Some(.WrongLength { function: 15, expected: 8, actual: 7 })
+    assert exception_for([16, 0, 0, 0, 2, 2, 0, 1]) == [0x90, 3]
+    assert exception_for([15, 0, 0, 0, 9, 1, 0xFF]) == [0x8F, 3]
+    assert exception_for([15, 0, 0]) == [0x8F, 3]
+}
+
+test "address overflow answers exception 2, after the count is accepted" {
+    assert request_error([3, 0xFF, 0xFF, 0, 2]) == .Some(.AddressOverflow { function: 3, address: 65535, count: 2 })
+    assert exception_for([3, 0xFF, 0xFF, 0, 2]) == [0x83, 2]
+    assert exception_for([16, 0xFF, 0xFF, 0, 2, 4, 0, 0, 0, 0]) == [0x90, 2]
+    // Wrong in both ways: the specification checks the count first.
+    assert exception_for([3, 0xFF, 0xFF, 0, 126]) == [0x83, 3]
+}
+
+test "responses must answer the request" {
+    let read = Request.ReadHoldingRegisters(ReadRegisterRange.new(0, 2)?)
+    assert response_error([4, 4, 0, 0, 0, 0], read) == .Some(.WrongFunction { expected: 3, actual: 4 })
+    assert response_error([0x84, 1], read) == .Some(.WrongFunction { expected: 3, actual: 0x84 })
+    assert response_error([3, 2, 0, 0], read) == .Some(.WrongLength { expected: 6, actual: 4 })
+    assert response_error([3, 2, 0, 0, 0, 0], read) == .Some(.WrongLength { expected: 6, actual: 4 })
+    assert response_error([3, 4, 0, 0, 0], read) == .Some(.WrongLength { expected: 6, actual: 5 })
+    assert response_error([3], read) == .Some(.WrongLength { expected: 6, actual: 1 })
+    assert response_error([0x83], read) == .Some(.WrongLength { expected: 2, actual: 1 })
+    let write = Request.WriteSingleRegister { address: 1, value: 3 }
+    assert response_error([6, 0, 2, 0, 3], write) == .Some(.WrongEcho)
+    assert response_error([6, 0, 1, 0, 4], write) == .Some(.WrongEcho)
+    let coil = Request.WriteSingleCoil { address: 1, on: true }
+    assert response_error([5, 0, 1, 0, 0], coil) == .Some(.WrongEcho)
+    let many = Request.WriteMultipleRegisters(RegisterWrite.new(1, [7, 8])?)
+    assert response_error([16, 0, 1, 0, 1], many) == .Some(.WrongEcho)
+}
+
+test "nonzero coil padding is ignored" {
+    let request = Request.ReadCoils(ReadCoilRange.new(0, 3)?)
+    let dirty = pdu_of([1, 1, 0xFD])?
+    let response = Response.decode(dirty, request)?
+    assert response == .ReadCoils(CoilValues.new([true, false, true])?)
+    assert response.encode().bytes() == [1, 1, 0x05]
+    let write = pdu_of([15, 0, 0, 0, 3, 1, 0xFD])?
+    assert Request.decode(write)? == .WriteMultipleCoils(CoilWrite.new(0, [true, false, true])?)
+}
+
+test "frames" {
+    assert frame_error([]) == .Some(.Truncated { expected: 7, actual: 0 })
+    assert frame_error([0, 1, 0, 0, 0, 2]) == .Some(.Truncated { expected: 7, actual: 6 })
+    assert frame_error([0, 1, 0, 0, 0, 2, 1]) == .Some(.Truncated { expected: 8, actual: 7 })
+    assert frame_error([0, 1, 0, 0, 0, 2, 1, 3, 9]) == .Some(.TrailingBytes { expected: 8, actual: 9 })
+    assert frame_error([0, 1, 0, 7, 0, 2, 1, 3]) == .Some(.InvalidProtocol { protocol: 7 })
+    assert frame_error([0, 1, 0, 0, 0, 1, 1]) == .Some(.InvalidLength { length: 1 })
+    assert frame_error([0, 1, 0, 0, 0, 255, 1]) == .Some(.InvalidLength { length: 255 })
+    assert Pdu.from_bytes([]).is_none()
+}
+
+test "the largest PDU makes a 260 byte frame" {
+    let bytes: Vec<u8> = []
+    for _ in 0..253u64 { bytes.push(3) }
+    let pdu = pdu_of(bytes)?
+    let frame = Frame { transaction: 65535, unit: 0, pdu }
+    assert frame.encode().len() == 260
+    assert Frame.decode(frame.encode())? == frame
+    bytes.push(3)
+    assert Pdu.from_bytes(bytes).is_none()
+}

@@ -1,0 +1,249 @@
+/// The server on a simulated network and clock, with raw sockets as its clients.
+namespace aedr.server
+
+priv const PORT: u16 = 1502
+
+priv fn config() -> Config { Config { address: std.sys.SocketAddr.localhost(PORT) } }
+
+/// Gives the server a turn without letting it wait.
+priv fn turn(mut s: Server) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, aedr.registers.RegisterMap } fails { std.sys.IoError }
+{ s.poll(std.time.millis(0))? }
+
+/// A connection to the server that never blocks the test.
+priv fn dial() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(PORT), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+priv fn send(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let _ = std.sys.Net.send_vectored2(fd, bytes, [])?
+}
+
+/// Everything that has arrived, or `.None` if the server closed the connection and nothing is left.
+priv fn received(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let all: Vec<u8> = []
+    loop {
+        let bytes = std.bytes.Bytes.new()
+        match try std.sys.Net.recv_upto(fd, mut bytes, 4096) {
+            .Ok(0) => return if all.is_empty() { .None } else { .Some(move all) },
+            .Ok(_) => all.push_bytes(bytes.view_of()),
+            .Err(e) => return if would_block(e) { .Some(move all) } else { .None },
+        }
+    }
+}
+
+/// A write of `value` to holding register 0. Its reply is the same bytes.
+priv fn write(transaction: u16, value: u16) -> Vec<u8> {
+    let request: aedr.codec.Request = .WriteSingleRegister { address: 0, value }
+    aedr.codec.Frame { transaction, unit: 3, pdu: request.encode() }.encode()
+}
+
+test "requests are answered in order, however they arrive" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, aedr.tank.Simulated(aedr.tank.Config {}) } {
+        let s = Server.open(config())?
+        defer s.close()
+        assert s.port()? == PORT
+        assert turn(mut s)? == 0
+        let c = dial()?
+        defer std.sys.Net.close_quiet(move c)
+        assert turn(mut s)? == 0
+        // Two and a half requests, then the rest one byte at a time.
+        let bytes = write(1, 10)
+        bytes.push_bytes(write(2, 20))
+        bytes.push_bytes(write(3, 30))
+        send(c, bytes.view_of()[..30])?
+        assert turn(mut s)? == 2
+        assert received(c) == .Some(bytes.view_of()[..24].to_vec())
+        for i in 30..35 {
+            send(c, bytes.view_of()[i..i + 1])?
+            assert turn(mut s)? == 0
+        }
+        send(c, bytes.view_of()[35..])?
+        assert turn(mut s)? == 1
+        assert received(c) == .Some(write(3, 30))
+        // An exception response, for a register the tank does not have.
+        send(c, [0, 4, 0, 0, 0, 6, 9, 3, 0, 4, 0, 1])?
+        assert turn(mut s)? == 1
+        assert received(c) == .Some([0, 4, 0, 0, 0, 3, 9, 0x83, 2])
+    }
+}
+
+test "poll waits no longer than asked, and wakes for a request" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, aedr.tank.Simulated(aedr.tank.Config {}) } {
+        let s = Server.open(config())?
+        defer s.close()
+        let start = std.sim.Env.now_ns()
+        assert s.poll(std.time.millis(20))? == 0
+        assert std.sim.Env.now_ns() - start == 20000000
+        let c = dial()?
+        defer std.sys.Net.close_quiet(move c)
+        assert turn(mut s)? == 0
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 5000000 })
+        send(c, write(1, 1))?
+        assert s.poll(std.time.seconds(9))? == 1
+        assert std.sim.Env.now_ns() - start == 25000000
+    }
+}
+
+test "a full server closes the connection unused the longest" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, aedr.tank.Simulated(aedr.tank.Config {}) } {
+        let s = Server.open(Config { address: std.sys.SocketAddr.localhost(PORT), max_connections: 2 })?
+        defer s.close()
+        let a = dial()?
+        defer std.sys.Net.close_quiet(move a)
+        assert turn(mut s)? == 0
+        std.sim.Env.advance(std.time.millis(1))
+        let b = dial()?
+        defer std.sys.Net.close_quiet(move b)
+        assert turn(mut s)? == 0
+        std.sim.Env.advance(std.time.millis(1))
+        // `a` is older, but its request is newer. It arrives together with the newcomer.
+        send(a, write(1, 1))?
+        let c = dial()?
+        defer std.sys.Net.close_quiet(move c)
+        assert turn(mut s)? == 1
+        assert received(a) == .Some(write(1, 1)) && received(b).is_none()
+        assert s.connections.len() == 2
+        send(c, write(5, 5))?
+        assert turn(mut s)? == 1
+        assert received(c) == .Some(write(5, 5))
+    }
+}
+
+test "an idle connection is closed, and half a request is idle" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, aedr.tank.Simulated(aedr.tank.Config {}) } {
+        let s = Server.open(config())?
+        defer s.close()
+        let busy = dial()?
+        defer std.sys.Net.close_quiet(move busy)
+        let slow = dial()?
+        defer std.sys.Net.close_quiet(move slow)
+        assert turn(mut s)? == 0
+        assert s.poll(std.time.seconds(40))? == 0
+        send(busy, write(1, 1))?
+        send(slow, [0, 1, 0])?
+        assert s.poll(std.time.seconds(1))? == 1
+        assert s.poll(std.time.seconds(19))? == 0
+        assert received(slow) == .Some([])
+        assert s.poll(std.time.seconds(2))? == 0
+        assert received(slow).is_none() && s.connections.len() == 1
+        send(busy, write(2, 2))?
+        assert turn(mut s)? == 1
+    }
+}
+
+test "a stream that cannot be read is closed after the requests before it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, aedr.tank.Simulated(aedr.tank.Config {}) } {
+        let s = Server.open(config())?
+        defer s.close()
+        // Another protocol id, then function codes 0x83 and 0, which have no exception response.
+        let bad: Vec<Vec<u8>> = [[0, 2, 0, 1, 0, 6], [0, 2, 0, 0, 0, 6, 1, 0x83, 0, 0, 0, 1], [0, 2, 0, 0, 0, 2, 1, 0]]
+        for tail in bad {
+            let c = dial()?
+            defer std.sys.Net.close_quiet(move c)
+            assert turn(mut s)? == 0
+            let bytes = write(1, 1)
+            bytes.push_bytes(tail)
+            bytes.push_bytes(write(3, 3))
+            send(c, bytes)?
+            assert turn(mut s)? == 1
+            assert received(c) == .Some(write(1, 1))
+            assert received(c).is_none() && s.connections.is_empty()
+        }
+        let last = aedr.codec.ReadRegisterRange.new(0, 1)?
+        assert aedr.registers.RegisterMap.read_holding_registers(1, last)?.values() == [1]
+    }
+}
+
+test "responses stop at the limit until they are sent" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, aedr.tank.Simulated(aedr.tank.Config {}) } {
+        let s = Server.open(config())?
+        defer s.close()
+        let c = dial()?
+        defer std.sys.Net.close_quiet(move c)
+        assert turn(mut s)? == 0
+        for n in 0..1000u16 { s.connections[0].decoder.push(write(n, n)) }
+        // 342 responses of 12 bytes are the first to reach 4096.
+        assert answer_pending(mut s.connections[0]) == 342
+        assert answer_pending(mut s.connections[0]) == 0
+        // Once there is room, one turn answers the rest.
+        send(c, write(1000, 1000))?
+        assert turn(mut s)? == 659
+        assert received(c) == .Some(all_writes(1001))
+    }
+}
+
+priv fn all_writes(count: u16) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for n in 0..count { all.push_bytes(write(n, n)) }
+    all
+}
+
+test "a client that hangs up is forgotten, and close frees every socket" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, aedr.tank.Simulated(aedr.tank.Config {}) } {
+        {
+            let s = Server.open(config())?
+            defer s.close()
+            let a = dial()?
+            defer std.sys.Net.close_quiet(move a)
+            {
+                let b = dial()?
+                defer std.sys.Net.close_quiet(move b)
+                assert turn(mut s)? == 0
+                assert s.connections.len() == 2
+            }
+            assert turn(mut s)? == 0
+            assert s.connections.len() == 1
+            // A request followed by a half-close is still answered.
+            send(a, write(1, 1))?
+            std.sys.Net.shutdown_write(a)?
+            assert turn(mut s)? == 1
+            assert received(a) == .Some(write(1, 1))
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+        // The port is free again, and a second server on it is an error.
+        let first = Server.open(config())?
+        defer first.close()
+        let refused = try {
+            let second = Server.open(config())?
+            second.close()
+            false
+        } catch { std.sys.IoError { .. } => true }
+        assert refused
+        assert std.sim.NetCtrl.open_socket_count() == 1
+    }
+}
+
+test "random bytes never stop the server" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, aedr.tank.Simulated(aedr.tank.Config {}) } {
+        let s = Server.open(config())?
+        defer s.close()
+        let noise: u64 = 88172645463325252
+        for round in 0..600u16 {
+            let c = dial()?
+            defer std.sys.Net.close_quiet(move c)
+            // Half of the rounds send noise as the PDU of a good frame.
+            let size = 1 + noise % 40
+            let bytes: Vec<u8> = if round % 2 == 0 { [0, 1, 0, 0, 0, (size + 1).to_u8(), 1] } else { [] }
+            for i in 0..size {
+                noise = noise ^ (noise << 13)
+                noise = noise ^ (noise >> 7)
+                noise = noise ^ (noise << 17)
+                // Mostly known function codes, so that the noise gets past them.
+                let byte = (noise % 256).to_u8()
+                bytes.push(if i == 0 && round % 4 == 0 { byte % 18 } else { byte })
+            }
+            send(c, bytes)?
+            let _ = turn(mut s)?
+            let _ = turn(mut s)?
+        }
+        let c = dial()?
+        defer std.sys.Net.close_quiet(move c)
+        send(c, write(1, 1))?
+        assert s.poll(std.time.millis(1))? == 1
+        assert received(c) == .Some(write(1, 1))
+    }
+}

@@ -1,0 +1,54 @@
+/// Fills the simulated tank to its highest level, then drains it a little.
+namespace aedr.demo.client
+
+/// Any unit id will do: the tank answers them all.
+priv const UNIT: u8 = 1
+
+/// The tank answered with an exception or with something else than was asked.
+priv struct Refused { answer: aedr.codec.Response }
+
+/// `12.3` for 123.
+priv fn tenths(n: u16) -> str { "${n / 10}.${n % 10}" }
+
+/// Sends a write once. Without an answer, the caller cannot know whether it happened.
+priv fn write(mut client: aedr.client.Client, move request: aedr.codec.Request)
+    needs { std.sys.Host } fails { aedr.session.Error, Refused }
+{
+    let answer = client.call(UNIT, move request)?
+    if answer is .Exception { .. } { fail Refused { answer } }
+}
+
+/// Prints the level and the flows once a second.
+priv fn watch(mut client: aedr.client.Client, seconds: u64)
+    needs { std.sys.Host } fails { aedr.session.Error, Refused, aedr.codec.LimitError }
+{
+    for _ in 0..seconds {
+        let answer = client.call(UNIT, .ReadInputRegisters(aedr.codec.ReadRegisterRange.new(0, 3)?))?
+        let .ReadInputRegisters(v) = answer else { fail Refused { answer } }
+        let r = v.values()
+        std.sys.Stdio.eprintln("  level ${tenths(r[0])}%, in ${tenths(r[1])} L/s, out ${tenths(r[2])} L/s")
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let client = aedr.client.Client.new(aedr.client.Config { address: std.sys.SocketAddr.localhost(1502) })
+    defer { let _ = client.close() }
+    try {
+        std.sys.Stdio.eprintln("Close the valve and pump in 10 L/s:")
+        write(mut client, .WriteSingleCoil { address: 0, on: false })?
+        write(mut client, .WriteSingleRegister { address: 0, value: 100 })?
+        watch(mut client, 6)?
+        std.sys.Stdio.eprintln("Stop the pump and open the valve:")
+        write(mut client, .WriteSingleRegister { address: 0, value: 0 })?
+        write(mut client, .WriteSingleCoil { address: 0, on: true })?
+        watch(mut client, 4)?
+        0
+    } catch {
+        aedr.session.Error.NotSent(cause) => { std.sys.Stdio.eprintln("The tank cannot be reached ($cause). Is the server running?"); 1 }
+        aedr.session.Error.NoReply(cause) => { std.sys.Stdio.eprintln("No answer to a read ($cause)."); 1 }
+        aedr.session.Error.WriteOutcomeUnknown(cause) => { std.sys.Stdio.eprintln("A write may or may not have happened ($cause). Read the registers to find out."); 1 }
+        aedr.codec.LimitError.InvalidCount { .. } | aedr.codec.LimitError.AddressOverflow { .. } => 1
+        Refused { answer } => { std.sys.Stdio.eprintln("The tank refused: $answer"); 1 }
+    }
+}
