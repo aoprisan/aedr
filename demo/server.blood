@@ -1,0 +1,16 @@
+/// Serves a small simulated tank on port 1502 until it is stopped.
+namespace aedr.demo.server
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { aedr.tank.Simulated(aedr.tank.Config { capacity: 100 }) } {
+        try {
+            let server = aedr.server.Server.open(aedr.server.Config { address: std.sys.SocketAddr.localhost(1502) })?
+            defer server.close()
+            std.sys.Stdio.eprintln("The tank listens on 127.0.0.1:1502. Stop it with Ctrl-C.")
+            while true { let _ = server.poll(std.time.seconds(1))? }
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Cannot serve on port 1502: $kind"); 1 }
+        }
+    }
+}

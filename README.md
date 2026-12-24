@@ -13,6 +13,28 @@ It has a client, a server and a simulated device:
 - `aedr.server` accepts connections and answers their requests.
 - `aedr.tank` is a simulated water tank to serve as an example.
 
+## Try it
+
+Needs Blood 0.0.22 and Clang 16 or newer. Start the simulated tank, then fill it from a second terminal:
+
+```sh
+blood run aedr.demo.server.main
+blood run aedr.demo.client.main
+```
+
+The pump fills the tank until it reaches its highest level, and the open valve then drains it:
+
+```
+Close the valve and pump in 10 L/s:
+  level 50.0%, in 10.0 L/s, out 0.0 L/s
+  ...
+  level 90.0%, in 0.0 L/s, out 0.0 L/s
+Stop the pump and open the valve:
+  level 89.9%, in 0.0 L/s, out 5.0 L/s
+```
+
+The code is in [`demo`](demo).
+
 ## Client
 
 ```blood
@@ -53,12 +75,13 @@ To serve something else, write a layer for `aedr.registers.RegisterMap`. The ser
 
 ## Check it
 
-Needs Blood 0.0.22 and Clang 16 or newer.
-
 ```sh
 blood check && blood test && tools/check-purity.sh
+tools/interop.sh
 ```
+
+The second line runs the client and server [against pymodbus](docs/adr/0018-interop-with-pymodbus.md). It needs Python 3.11 or newer and fetches pymodbus the first time.
 
 The tests include random network faults and a [model of the client](docs/adr/0017-client-model.md), checked in every order of events for a small number of requests.
 
-The design decisions are in [`docs/adr`](docs/adr). The behavior follows the public [Modbus specifications](https://www.modbus.org/).
+The design decisions are in [`docs/adr`](docs/adr). RTU, TLS and functions other than those above are not supported. The behavior follows the public [Modbus specifications](https://www.modbus.org/).
