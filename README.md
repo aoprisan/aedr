@@ -15,7 +15,7 @@ It has a client, a server and a simulated device:
 
 ## Try it
 
-Needs Blood 0.0.22 and Clang 16 or newer. Start the simulated tank, then fill it from a second terminal:
+Needs Blood 0.0.23 and Clang 16 or newer. Start the simulated tank, then fill it from a second terminal:
 
 ```sh
 blood run aedr.demo.server.main
