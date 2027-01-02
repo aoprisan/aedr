@@ -1,0 +1,35 @@
+name: ci
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the compiler that workspace.blood pins.
+      - uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - run: blood lint
+      - run: tools/check-purity.sh
+
+  # The client and the server against pymodbus.
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the compiler that workspace.blood pins.
+      - uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
+      - run: blood pkg fetch
+      - run: tools/interop.sh
